@@ -1,0 +1,465 @@
+#!/usr/bin/env node
+// Offline Kaggle Writeup Chart & Metrics Generator for PLE (zero external dependencies).
+// Reads `eval/run.py`'s `results.json` (+ optional `eval/dev_set.yaml`) and outputs:
+//   1. score-vs-cost.svg       — Mandatory Kaggle Writeup Figure 2 (Score vs. Cost/Tokens by discipline)
+//   2. failure-breakdown.svg   — Mandatory Kaggle Writeup Figure 3 (Discipline & failure-bucket breakdown)
+//   3. writeup-metrics.md      — Ready-to-paste summary tables for the <=2,000-word technical report
+//
+// Usage:
+//   node scripts/report-charts.mjs --results runs/<run>/results.json [--dev-set ../ple/eval/dev_set.yaml] [--out report-out]
+
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const DOMAIN_COLORS = {
+  "Mechanical engineering": "#2563eb",
+  "Electrical engineering": "#d97706",
+  "Civil engineering": "#059669",
+  "Structural engineering": "#dc2626",
+  Unknown: "#64748b",
+};
+
+const DOMAIN_SHORT = {
+  "Mechanical engineering": "Mechanical",
+  "Electrical engineering": "Electrical",
+  "Civil engineering": "Civil",
+  "Structural engineering": "Structural",
+  Unknown: "Other",
+};
+
+function escXml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/** Minimal parser for `eval/dev_set.yaml` extracting id -> { domain, grading, title }. */
+export function parseDevSetYaml(yamlText) {
+  const map = new Map();
+  let cur = null;
+  for (const rawLine of String(yamlText || "").split(/\r?\n/)) {
+    const idMatch = rawLine.match(/^\s*-\s+id:\s*(.+?)\s*$/);
+    if (idMatch) {
+      cur = { id: idMatch[1].replace(/^['"]|['"]$/g, ""), domain: "Unknown", grading: "unknown", title: "" };
+      map.set(cur.id, cur);
+      continue;
+    }
+    if (!cur) continue;
+    const domMatch = rawLine.match(/^\s+domain:\s*(.+?)\s*$/);
+    if (domMatch) cur.domain = domMatch[1].replace(/^['"]|['"]$/g, "");
+    const grdMatch = rawLine.match(/^\s+grading:\s*(.+?)\s*$/);
+    if (grdMatch) cur.grading = grdMatch[1].replace(/^['"]|['"]$/g, "");
+    const titleMatch = rawLine.match(/^\s+title:\s*(.+?)\s*$/);
+    if (titleMatch) cur.title = titleMatch[1].replace(/^['"]|['"]$/g, "");
+  }
+  return map;
+}
+
+/** Extract token counts from a task row regardless of nested key naming conventions. */
+function extractTokens(task) {
+  const t = task?.tokens && typeof task.tokens === "object" ? task.tokens : {};
+  const input = Number(t.input ?? t.input_tokens ?? t.prompt_tokens ?? 0) || 0;
+  const cache = Number(t.cache ?? t.cache_read ?? t.cache_read_tokens ?? t.cached_tokens ?? 0) || 0;
+  const output = Number(t.output ?? t.output_tokens ?? t.completion_tokens ?? 0) || 0;
+  return { input, cache, output, total: input + output };
+}
+
+/** Classify a task outcome into failure/quality buckets aligned with s = 0.4*p + 0.6*G*O'. */
+export function classifyOutcome(task) {
+  const status = String(task.status || "").toLowerCase();
+  const kind = String(task.kind || "").toLowerCase();
+  if (!task.measured) return "Unmeasured / Fault";
+  if (status.includes("timeout") || kind.includes("timeout")) {
+    return task.score > 0 ? "Timed Out (Partial)" : "Timed Out (0)";
+  }
+  if (task.score >= 0.7) return "Strong (>=0.70)";
+  if (task.score > 0.405) return "Feasible, Sub-Optimal (0.41-0.69)";
+  if (task.score > 0) return "Hard-Gate Capped (<=0.40)";
+  return "Zero / Failed (0.00)";
+}
+
+/** Compute normalized enriched rows & aggregate KPIs from `results.json`. */
+export function analyzeResults(resultsJson, devSetMap = new Map(), pricing = { inputPerM: 5, cachePerM: 0.5, outputPerM: 25 }) {
+  const rows = (Array.isArray(resultsJson?.tasks) ? resultsJson.tasks : []).map((t) => {
+    const meta = devSetMap.get(t.id) || { domain: "Unknown", grading: "unknown", title: "" };
+    const tok = extractTokens(t);
+    const uncachedInput = Math.max(0, tok.input - tok.cache);
+    const costUsd =
+      (uncachedInput / 1e6) * pricing.inputPerM
+      + (tok.cache / 1e6) * pricing.cachePerM
+      + (tok.output / 1e6) * pricing.outputPerM;
+    return {
+      id: t.id,
+      domain: meta.domain,
+      grading: meta.grading,
+      title: meta.title,
+      score: Number(t.score ?? 0),
+      measured: Boolean(t.measured),
+      status: String(t.status || ""),
+      kind: String(t.kind || ""),
+      seconds: Number(t.seconds ?? 0),
+      tokens: tok,
+      costUsd,
+      bucket: classifyOutcome(t),
+    };
+  });
+
+  const n = rows.length || 1;
+  const meanScore = rows.reduce((acc, r) => acc + r.score, 0) / n;
+  const totalCostUsd = rows.reduce((acc, r) => acc + r.costUsd, 0);
+  const totalInput = rows.reduce((acc, r) => acc + r.tokens.input, 0);
+  const totalCache = rows.reduce((acc, r) => acc + r.tokens.cache, 0);
+  const totalOutput = rows.reduce((acc, r) => acc + r.tokens.output, 0);
+  const meanMinutes = rows.reduce((acc, r) => acc + r.seconds, 0) / n / 60;
+  const cacheHitRate = totalInput > 0 ? (totalCache / totalInput) * 100 : 0;
+
+  return {
+    submission: resultsJson?.submission || "planto",
+    model: resultsJson?.model || "unknown",
+    judgeModel: resultsJson?.judge_model || "unknown",
+    date: resultsJson?.date || new Date().toISOString(),
+    rows,
+    summary: {
+      taskCount: rows.length,
+      measuredCount: rows.filter((r) => r.measured).length,
+      meanScore,
+      totalCostUsd,
+      meanCostUsd: totalCostUsd / n,
+      totalInput,
+      totalCache,
+      totalOutput,
+      cacheHitRate,
+      meanMinutes,
+    },
+  };
+}
+
+/** Generate clean, self-contained Score-vs-Cost SVG scatter chart. */
+export function renderScoreVsCostSvg(analysis) {
+  const W = 960;
+  const H = 560;
+  const pad = { top: 82, right: 210, bottom: 72, left: 76 };
+  const plotW = W - pad.left - pad.right;
+  const plotH = H - pad.top - pad.bottom;
+
+  const maxCost = Math.max(1, ...analysis.rows.map((r) => r.costUsd)) * 1.12;
+  const xOf = (c) => pad.left + (c / maxCost) * plotW;
+  const yOf = (s) => pad.top + (1 - Math.max(0, Math.min(1, s))) * plotH;
+
+  const gridLines = [];
+  for (let i = 0; i <= 5; i += 1) {
+    const s = i * 0.2;
+    const y = yOf(s);
+    gridLines.push(`<line x1="${pad.left}" y1="${y.toFixed(1)}" x2="${pad.left + plotW}" y2="${y.toFixed(1)}" stroke="#e2e8f0" stroke-width="1"/>`);
+    gridLines.push(`<text x="${pad.left - 12}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="12" fill="#475569">${(s * 100).toFixed(0)}%</text>`);
+  }
+  for (let i = 0; i <= 5; i += 1) {
+    const c = (maxCost * i) / 5;
+    const x = xOf(c);
+    gridLines.push(`<line x1="${x.toFixed(1)}" y1="${pad.top}" x2="${x.toFixed(1)}" y2="${pad.top + plotH}" stroke="#f1f5f9" stroke-width="1"/>`);
+    gridLines.push(`<text x="${x.toFixed(1)}" y="${pad.top + plotH + 22}" text-anchor="middle" font-size="12" fill="#475569">$${c.toFixed(2)}</text>`);
+  }
+
+  const meanY = yOf(analysis.summary.meanScore);
+  const capY = yOf(0.4);
+
+  const dots = analysis.rows.map((r) => {
+    const cx = xOf(r.costUsd).toFixed(1);
+    const cy = yOf(r.score).toFixed(1);
+    const color = DOMAIN_COLORS[r.domain] || DOMAIN_COLORS.Unknown;
+    const radius = r.grading === "checks" ? 7 : r.grading === "checks-judge" ? 6.5 : 6;
+    const stroke = r.measured ? "#ffffff" : "#0f172a";
+    const label = r.score <= 0.4 || r.costUsd >= maxCost * 0.65
+      ? `<text x="${(Number(cx) + 9).toFixed(1)}" y="${(Number(cy) + 4).toFixed(1)}" font-size="10" fill="#334155">${escXml(r.id.slice(0, 22))}</text>`
+      : "";
+    return `<g><circle cx="${cx}" cy="${cy}" r="${radius}" fill="${color}" fill-opacity="0.88" stroke="${stroke}" stroke-width="1.5"><title>${escXml(`${r.id} | ${r.domain} | score=${(r.score * 100).toFixed(1)}% | cost=$${r.costUsd.toFixed(2)}`)}</title></circle>${label}</g>`;
+  });
+
+  const legend = Object.entries(DOMAIN_COLORS)
+    .filter(([dom]) => dom !== "Unknown" || analysis.rows.some((r) => r.domain === "Unknown"))
+    .map(([dom, color], idx) => {
+      const y = pad.top + 18 + idx * 26;
+      const lx = pad.left + plotW + 24;
+      const domRows = analysis.rows.filter((r) => r.domain === dom);
+      const domMean = domRows.length ? (domRows.reduce((a, b) => a + b.score, 0) / domRows.length) * 100 : 0;
+      return `<circle cx="${lx}" cy="${y}" r="6" fill="${color}"/><text x="${lx + 14}" y="${y + 4}" font-size="12" fill="#1e293b">${escXml(DOMAIN_SHORT[dom])} (${domRows.length}, ${domMean.toFixed(0)}%)</text>`;
+    });
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="Segoe UI, Inter, Arial, sans-serif">
+  <rect width="${W}" height="${H}" fill="#ffffff"/>
+  <text x="${pad.left}" y="34" font-size="20" font-weight="700" fill="#0f172a">${escXml(analysis.submission)} — PLE Dev Set Score vs. Cost</text>
+  <text x="${pad.left}" y="56" font-size="12.5" fill="#475569">Model: ${escXml(analysis.model)}  |  Mean Score: ${(analysis.summary.meanScore * 100).toFixed(1)}%  |  Total Est. Cost: $${analysis.summary.totalCostUsd.toFixed(2)}  |  Cache Hit: ${analysis.summary.cacheHitRate.toFixed(1)}%</text>
+
+  ${gridLines.join("\n  ")}
+
+  <line x1="${pad.left}" y1="${capY.toFixed(1)}" x2="${pad.left + plotW}" y2="${capY.toFixed(1)}" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="${pad.left + plotW - 6}" y="${(capY - 6).toFixed(1)}" text-anchor="end" font-size="11" font-weight="600" fill="#b45309">G=0 Hard-Constraint Cap (40%)</text>
+
+  <line x1="${pad.left}" y1="${meanY.toFixed(1)}" x2="${pad.left + plotW}" y2="${meanY.toFixed(1)}" stroke="#0f766e" stroke-width="1.8" stroke-dasharray="4 4"/>
+  <text x="${pad.left + plotW - 6}" y="${(meanY - 6).toFixed(1)}" text-anchor="end" font-size="11" font-weight="600" fill="#0f766e">Mean Score (${(analysis.summary.meanScore * 100).toFixed(1)}%)</text>
+
+  <rect x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}" fill="none" stroke="#94a3b8" stroke-width="1.2"/>
+  ${dots.join("\n  ")}
+
+  <text x="${pad.left + plotW / 2}" y="${H - 20}" text-anchor="middle" font-size="13" font-weight="600" fill="#334155">Estimated API Cost per Task (USD)</text>
+  <text x="22" y="${pad.top + plotH / 2}" text-anchor="middle" font-size="13" font-weight="600" fill="#334155" transform="rotate(-90 22 ${pad.top + plotH / 2})">Normalized PLE Score (%)</text>
+
+  <text x="${pad.left + plotW + 18}" y="${pad.top - 4}" font-size="12.5" font-weight="700" fill="#0f172a">Disciplines (n, mean)</text>
+  ${legend.join("\n  ")}
+</svg>`;
+}
+
+/** Generate Failure Breakdown & Discipline Summary SVG. */
+export function renderFailureBreakdownSvg(analysis) {
+  const W = 960;
+  const H = 500;
+  const disciplines = ["Mechanical engineering", "Electrical engineering", "Civil engineering", "Structural engineering"];
+  const buckets = [
+    { name: "Strong (>=0.70)", color: "#16a34a" },
+    { name: "Feasible, Sub-Optimal (0.41-0.69)", color: "#2563eb" },
+    { name: "Hard-Gate Capped (<=0.40)", color: "#f59e0b" },
+    { name: "Timed Out (Partial)", color: "#ea580c" },
+    { name: "Timed Out (0)", color: "#dc2626" },
+    { name: "Zero / Failed (0.00)", color: "#991b1b" },
+    { name: "Unmeasured / Fault", color: "#64748b" },
+  ];
+
+  const leftBars = disciplines.map((dom, idx) => {
+    const items = analysis.rows.filter((r) => r.domain === dom);
+    const mean = items.length ? items.reduce((a, b) => a + b.score, 0) / items.length : 0;
+    const y = 115 + idx * 72;
+    const barW = Math.round(mean * 280);
+    const color = DOMAIN_COLORS[dom];
+    return `
+      <text x="48" y="${y}" font-size="13" font-weight="600" fill="#1e293b">${escXml(DOMAIN_SHORT[dom])} (${items.length} tasks)</text>
+      <rect x="48" y="${y + 10}" width="280" height="24" rx="5" fill="#f1f5f9"/>
+      <rect x="48" y="${y + 10}" width="${barW}" height="24" rx="5" fill="${color}"/>
+      <text x="${56 + barW}" y="${y + 27}" font-size="12.5" font-weight="700" fill="#0f172a">${(mean * 100).toFixed(1)}%</text>`;
+  });
+
+  const maxCount = Math.max(1, ...buckets.map((b) => analysis.rows.filter((r) => r.bucket === b.name).length));
+  const rightBars = buckets.map((b, idx) => {
+    const count = analysis.rows.filter((r) => r.bucket === b.name).length;
+    const y = 110 + idx * 48;
+    const barW = Math.round((count / maxCount) * 230);
+    return `
+      <text x="470" y="${y}" font-size="12.5" fill="#1e293b">${escXml(b.name)}</text>
+      <rect x="470" y="${y + 8}" width="230" height="18" rx="4" fill="#f1f5f9"/>
+      <rect x="470" y="${y + 8}" width="${barW}" height="18" rx="4" fill="${b.color}"/>
+      <text x="${478 + barW}" y="${y + 22}" font-size="12" font-weight="700" fill="#0f172a">${count}</text>`;
+  });
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="Segoe UI, Inter, Arial, sans-serif">
+  <rect width="${W}" height="${H}" fill="#ffffff"/>
+  <text x="48" y="36" font-size="20" font-weight="700" fill="#0f172a">${escXml(analysis.submission)} — Discipline Scores &amp; Failure Breakdown</text>
+  <text x="48" y="58" font-size="12.5" fill="#475569">Dev Set Tasks: ${analysis.summary.taskCount}  |  Measured: ${analysis.summary.measuredCount}  |  Mean Score: ${(analysis.summary.meanScore * 100).toFixed(1)}%  |  Avg Runtime: ${analysis.summary.meanMinutes.toFixed(1)} min</text>
+
+  <text x="48" y="90" font-size="14" font-weight="700" fill="#0f172a">Mean Score by Engineering Discipline</text>
+  ${leftBars.join("\n")}
+
+  <line x1="425" y1="78" x2="425" y2="${H - 36}" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="470" y="90" font-size="14" font-weight="700" fill="#0f172a">Outcome &amp; Failure Buckets (G=1 vs. G=0)</text>
+  ${rightBars.join("\n")}
+</svg>`;
+}
+
+/** Generate Markdown metrics & failure-analysis summary ready for Kaggle Writeup. */
+export function renderWriteupMarkdown(analysis) {
+  const s = analysis.summary;
+  const byDomain = new Map();
+  for (const r of analysis.rows) {
+    if (!byDomain.has(r.domain)) byDomain.set(r.domain, []);
+    byDomain.get(r.domain).push(r);
+  }
+  const domainRows = [...byDomain.entries()].map(([dom, items]) => {
+    const mean = items.reduce((a, b) => a + b.score, 0) / items.length;
+    const cost = items.reduce((a, b) => a + b.costUsd, 0);
+    const hardCapped = items.filter((i) => i.score > 0 && i.score <= 0.405).length;
+    return `| ${dom} | ${items.length} | ${(mean * 100).toFixed(1)}% | $${cost.toFixed(2)} | ${hardCapped} |`;
+  });
+
+  const sortedAsc = [...analysis.rows].sort((a, b) => a.score - b.score);
+  const bottomRows = sortedAsc.slice(0, 8).map(
+    (r) => `| \`${r.id}\` | ${DOMAIN_SHORT[r.domain]} | \`${r.grading}\` | ${(r.score * 100).toFixed(1)}% | ${(r.seconds / 60).toFixed(1)}m | $${r.costUsd.toFixed(2)} | ${r.bucket} |`,
+  );
+
+  return `# ${analysis.submission} — PLE Dev-Set Evaluation Report
+
+- **Model**: \`${analysis.model}\` (Judge: \`${analysis.judgeModel}\`)
+- **Tasks Measured**: ${s.measuredCount} / ${s.taskCount}
+- **Mean Dev Score**: **${(s.meanScore * 100).toFixed(2)}%**
+- **Total Tokens**: ${(s.totalInput / 1e6).toFixed(2)}M input (${s.cacheHitRate.toFixed(1)}% cached) + ${(s.totalOutput / 1e6).toFixed(2)}M output
+- **Estimated Cost**: $${s.totalCostUsd.toFixed(2)} total ($${s.meanCostUsd.toFixed(2)} / task)
+- **Mean Runtime**: ${s.meanMinutes.toFixed(1)} min / task
+
+## Discipline Breakdown
+
+| Discipline | Tasks | Mean Score | Est. Cost | Hard-Gate Capped (<=40%) |
+|---|---:|---:|---:|---:|
+${domainRows.join("\n")}
+
+## Lowest-Scoring Tasks (Failure Analysis Focus)
+
+| Task | Discipline | Grader | Score | Runtime | Est. Cost | Outcome Bucket |
+|---|---|---|---:|---:|---:|---|
+${bottomRows.join("\n")}
+`;
+}
+
+export function generateReport({ resultsPath, devSetPath, outDir, pricing }) {
+  const results = JSON.parse(fs.readFileSync(resultsPath, "utf8"));
+  const devSetMap = devSetPath && fs.existsSync(devSetPath)
+    ? parseDevSetYaml(fs.readFileSync(devSetPath, "utf8"))
+    : new Map();
+  const analysis = analyzeResults(results, devSetMap, pricing);
+
+  fs.mkdirSync(outDir, { recursive: true });
+  const scoreSvgPath = path.join(outDir, "score-vs-cost.svg");
+  const failSvgPath = path.join(outDir, "failure-breakdown.svg");
+  const mdPath = path.join(outDir, "writeup-metrics.md");
+
+  fs.writeFileSync(scoreSvgPath, renderScoreVsCostSvg(analysis), "utf8");
+  fs.writeFileSync(failSvgPath, renderFailureBreakdownSvg(analysis), "utf8");
+  fs.writeFileSync(mdPath, renderWriteupMarkdown(analysis), "utf8");
+  return { analysis, scoreSvgPath, failSvgPath, mdPath };
+}
+
+/** Render side-by-side Cross-Model Generalizability SVG for the 15-pt Stage 1 rubric. */
+export function renderCrossModelSvg(analyses) {
+  const W = 960;
+  const H = 520;
+  const disciplines = ["Overall", "Mechanical engineering", "Electrical engineering", "Civil engineering", "Structural engineering"];
+  const palette = ["#2563eb", "#059669", "#d97706", "#7c3aed"];
+  const pad = { top: 96, right: 48, bottom: 72, left: 76 };
+  const plotW = W - pad.left - pad.right;
+  const plotH = H - pad.top - pad.bottom;
+
+  const scoreFor = (a, dom) => {
+    if (dom === "Overall") return a.summary.meanScore;
+    const sub = a.rows.filter((r) => r.domain === dom);
+    return sub.length ? sub.reduce((acc, r) => acc + r.score, 0) / sub.length : 0;
+  };
+
+  const grid = [];
+  for (let i = 0; i <= 5; i += 1) {
+    const s = i * 0.2;
+    const y = pad.top + (1 - s) * plotH;
+    grid.push(`<line x1="${pad.left}" y1="${y.toFixed(1)}" x2="${pad.left + plotW}" y2="${y.toFixed(1)}" stroke="#e2e8f0" stroke-width="1"/>`);
+    grid.push(`<text x="${pad.left - 12}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="12" fill="#475569">${(s * 100).toFixed(0)}%</text>`);
+  }
+
+  const groupW = plotW / disciplines.length;
+  const barW = Math.min(46, Math.floor((groupW - 36) / Math.max(1, analyses.length)));
+  const bars = [];
+
+  disciplines.forEach((dom, gIdx) => {
+    const groupX = pad.left + gIdx * groupW;
+    const totalBarsW = barW * analyses.length + (analyses.length - 1) * 6;
+    const startX = groupX + (groupW - totalBarsW) / 2;
+    analyses.forEach((a, mIdx) => {
+      const val = scoreFor(a, dom);
+      const h = Math.max(2, val * plotH);
+      const x = startX + mIdx * (barW + 6);
+      const y = pad.top + plotH - h;
+      const color = palette[mIdx % palette.length];
+      bars.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW}" height="${h.toFixed(1)}" rx="4" fill="${color}"/>`);
+      bars.push(`<text x="${(x + barW / 2).toFixed(1)}" y="${(y - 6).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">${(val * 100).toFixed(0)}%</text>`);
+    });
+    const label = dom === "Overall" ? "Overall Mean" : DOMAIN_SHORT[dom];
+    bars.push(`<text x="${(groupX + groupW / 2).toFixed(1)}" y="${pad.top + plotH + 24}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#1e293b">${escXml(label)}</text>`);
+  });
+
+  const legend = analyses.map((a, idx) => {
+    const lx = pad.left + idx * 290;
+    const color = palette[idx % palette.length];
+    return `<rect x="${lx}" y="66" width="14" height="14" rx="3" fill="${color}"/><text x="${lx + 20}" y="77" font-size="12" font-weight="600" fill="#1e293b">${escXml(a.model)} (${(a.summary.meanScore * 100).toFixed(1)}%, $${a.summary.meanCostUsd.toFixed(2)}/task)</text>`;
+  });
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="Segoe UI, Inter, Arial, sans-serif">
+  <rect width="${W}" height="${H}" fill="#ffffff"/>
+  <text x="${pad.left}" y="36" font-size="20" font-weight="700" fill="#0f172a">Planto — Cross-Model Generalizability Comparison (29 Dev Tasks)</text>
+  ${legend.join("\n  ")}
+  ${grid.join("\n  ")}
+  <line x1="${pad.left}" y1="${pad.top + plotH}" x2="${pad.left + plotW}" y2="${pad.top + plotH}" stroke="#94a3b8" stroke-width="1.2"/>
+  ${bars.join("\n  ")}
+</svg>`;
+}
+
+/** Generate Cross-Model Comparison SVG + Markdown table from 2+ `results.json` files. */
+export function generateComparisonReport({ resultsPaths, devSetPath, outDir, pricing }) {
+  const devSetMap = devSetPath && fs.existsSync(devSetPath)
+    ? parseDevSetYaml(fs.readFileSync(devSetPath, "utf8"))
+    : new Map();
+  const analyses = resultsPaths.map((rp) => {
+    const raw = JSON.parse(fs.readFileSync(rp, "utf8"));
+    return analyzeResults(raw, devSetMap, pricing);
+  });
+
+  fs.mkdirSync(outDir, { recursive: true });
+  const svgPath = path.join(outDir, "cross-model-comparison.svg");
+  const mdPath = path.join(outDir, "cross-model-table.md");
+  fs.writeFileSync(svgPath, renderCrossModelSvg(analyses), "utf8");
+
+  const domMean = (a, dom) => {
+    const sub = a.rows.filter((r) => r.domain === dom);
+    return sub.length ? `${((sub.reduce((x, y) => x + y.score, 0) / sub.length) * 100).toFixed(1)}%` : "N/A";
+  };
+  const rowsMd = analyses.map(
+    (a) => `| \`${a.model}\` | **${(a.summary.meanScore * 100).toFixed(1)}%** | ${domMean(a, "Structural engineering")} | ${domMean(a, "Civil engineering")} | ${domMean(a, "Electrical engineering")} | ${domMean(a, "Mechanical engineering")} | ${a.summary.meanMinutes.toFixed(1)} min | $${a.summary.meanCostUsd.toFixed(2)} |`,
+  );
+  const md = `## Cross-Model Generalizability Comparison
+
+| Model | Mean Dev Score | Structural | Civil | Electrical | Mechanical | Avg Runtime | Est. Cost / Task |
+|---|---:|---:|---:|---:|---:|---:|---:|
+${rowsMd.join("\n")}
+`;
+  fs.writeFileSync(mdPath, md, "utf8");
+  return { analyses, svgPath, mdPath };
+}
+
+// CLI entrypoint
+const isDirect = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isDirect) {
+  const args = process.argv.slice(2);
+  const getArg = (flag, fallback) => {
+    const idx = args.indexOf(flag);
+    return idx >= 0 && args[idx + 1] ? args[idx + 1] : fallback;
+  };
+  const compareIdx = args.indexOf("--compare");
+  const devSetPath = getArg("--dev-set", path.resolve("../ple/eval/dev_set.yaml"));
+  const outDir = getArg("--out", path.resolve("report-out"));
+  const pricing = {
+    inputPerM: Number(getArg("--price-in", "5")),
+    cachePerM: Number(getArg("--price-cache", "0.5")),
+    outputPerM: Number(getArg("--price-out", "25")),
+  };
+  if (compareIdx >= 0) {
+    const paths = [];
+    for (let i = compareIdx + 1; i < args.length && !args[i].startsWith("--"); i += 1) paths.push(args[i]);
+    if (paths.length < 2) {
+      console.error("Usage: node scripts/report-charts.mjs --compare <runA/results.json> <runB/results.json> [--out <dir>]");
+      process.exit(2);
+    }
+    const out = generateComparisonReport({ resultsPaths: paths, devSetPath, outDir, pricing });
+    console.log(`Generated cross-model comparison assets in ${outDir}:`);
+    console.log(`- ${out.svgPath}`);
+    console.log(`- ${out.mdPath}`);
+    process.exit(0);
+  }
+  const resultsPath = getArg("--results", "");
+  if (!resultsPath) {
+    console.error("Usage: node scripts/report-charts.mjs --results <results.json> [--dev-set <dev_set.yaml>] [--out <dir>]");
+    process.exit(2);
+  }
+  const out = generateReport({ resultsPath, devSetPath, outDir, pricing });
+  console.log(`Generated Kaggle writeup assets in ${outDir}:`);
+  console.log(`- ${out.scoreSvgPath}`);
+  console.log(`- ${out.failSvgPath}`);
+  console.log(`- ${out.mdPath}`);
+}

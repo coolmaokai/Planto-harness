@@ -1,0 +1,1116 @@
+// Comprehensive offline E2E & unit tests for dsh-pmd-harness (no Docker, no real API keys required).
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { WebSocket } from "ws";
+
+import { startServer } from "../serve.mjs";
+import { LlmClient } from "../src/llm-client.mjs";
+import { isAllowedMcpUrl, requiredText } from "../src/protocol.mjs";
+import {
+  CLOSURE,
+  VERDICT,
+  classifyTaskComplexity,
+  compactMessagesProgressive,
+  compactMessagesProgressiveAsync,
+  freezeEngineeringContract,
+  nextHigherEffort,
+  parseBlindVerdict,
+  resolveSpecialistDag,
+} from "../src/dsh-governance.mjs";
+import {
+  DSH_BLACKBOARD_PATH,
+  DSH_HANDOFF_PATH,
+  DSH_LEDGER_PATH,
+  DSH_TOOL_CACHE_DIR,
+  DshOfficeState,
+} from "../src/dsh-state.mjs";
+import {
+  buildMachineAuditPython,
+  collectCandidatePaths,
+  compileContractMachineChecks,
+} from "../src/engineering-checks.mjs";
+import { generateComparisonReport, generateReport, parseDevSetYaml } from "../scripts/report-charts.mjs";
+
+/** Extract plain text from a message whose content may be a string or Claude cache-marked text block array. */
+function msgText(m) {
+  if (!m) return "";
+  if (typeof m.content === "string") return m.content;
+  if (Array.isArray(m.content)) return m.content.map((p) => (typeof p?.text === "string" ? p.text : "")).join("\n");
+  return "";
+}
+
+/** Spin up a scripted local OpenAI-compatible SSE server. */
+function startMockLlm(handler) {
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    requests.push(body);
+    await handler(body, requests.length, req, res);
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      resolve({
+        url: `http://127.0.0.1:${port}/v1`,
+        requests,
+        close: () => new Promise((r) => {
+          server.closeAllConnections?.();
+          server.close(r);
+        }),
+      });
+    });
+  });
+}
+
+/** Write an OpenAI SSE chat completion response (text and/or tool_calls). */
+function sendSse(res, { content = "", toolCalls = null, thinkingBlocks = null, usage = { prompt_tokens: 100, completion_tokens: 40, prompt_tokens_details: { cached_tokens: 20 } }, finish = "stop" }) {
+  res.writeHead(200, { "Content-Type": "text/event-stream" });
+  if (thinkingBlocks) {
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { thinking_blocks: thinkingBlocks } }] })}\n\n`);
+  }
+  if (content) {
+    const mid = Math.max(1, Math.floor(content.length / 2));
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(0, mid) } }] })}\n\n`);
+    if (content.length > mid) {
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(mid) } }] })}\n\n`);
+    }
+  }
+  if (toolCalls && toolCalls.length) {
+    toolCalls.forEach((tc, index) => {
+      res.write(`data: ${JSON.stringify({
+        choices: [{
+          delta: {
+            tool_calls: [{
+              index,
+              id: tc.id || `call_${index + 1}`,
+              type: "function",
+              function: { name: tc.name, arguments: JSON.stringify(tc.args || {}) },
+            }],
+          },
+        }],
+      })}\n\n`);
+    });
+  }
+  res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: toolCalls?.length ? "tool_calls" : finish }], usage })}\n\n`);
+  res.write("data: [DONE]\n\n");
+  res.end();
+}
+
+/** Run a simulated PLE evaluator session over WebSocket against our harness server. */
+async function runMockEvaluator({ port, task, files = {}, onExec, onHttp, onConnected }) {
+  const vfs = new Map(Object.entries(files).map(([k, v]) => [k, Buffer.from(v, "utf8")]));
+  const logs = [];
+  const usages = [];
+  const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ws.close();
+      reject(new Error("Mock evaluator timed out"));
+    }, 15_000);
+
+    ws.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    ws.on("open", () => {
+      ws.send(JSON.stringify({
+        type: "task",
+        protocol: 1,
+        session: "test-session-1",
+        workdir: "/app",
+        limits: { agent_timeout_sec: 180, exec_timeout_sec: 600, max_output_bytes: 100000, max_write_bytes: 10000000 },
+        mcp_servers: [],
+        ...task,
+      }));
+      if (typeof onConnected === "function") onConnected(ws);
+    });
+
+    ws.on("message", async (raw) => {
+      const msg = JSON.parse(String(raw));
+      if (msg.type === "log") {
+        logs.push(msg.text);
+        return;
+      }
+      if (msg.type === "usage") {
+        usages.push(msg);
+        return;
+      }
+      if (msg.type === "done" || msg.type === "error") {
+        clearTimeout(timer);
+        ws.close();
+        resolve({ outcome: msg, vfs, logs, usages });
+        return;
+      }
+      if (msg.type === "exec") {
+        const res = onExec ? await onExec(msg.command, vfs) : { exit_code: 0, output: "ok", truncated: false, timed_out: false };
+        ws.send(JSON.stringify({ type: "result", id: msg.id, ...res }));
+        return;
+      }
+      if (msg.type === "read_file") {
+        if (!vfs.has(msg.path)) {
+          ws.send(JSON.stringify({ type: "result", id: msg.id, ok: false, error: `ENOENT: ${msg.path}` }));
+        } else {
+          const buf = vfs.get(msg.path);
+          ws.send(JSON.stringify({ type: "result", id: msg.id, ok: true, content_b64: buf.toString("base64"), size: buf.length, truncated: false }));
+        }
+        return;
+      }
+      if (msg.type === "write_file") {
+        const chunk = Buffer.from(msg.content_b64 || "", "base64");
+        const next = msg.append && vfs.has(msg.path) ? Buffer.concat([vfs.get(msg.path), chunk]) : chunk;
+        vfs.set(msg.path, next);
+        ws.send(JSON.stringify({ type: "result", id: msg.id, ok: true, size: next.length }));
+        return;
+      }
+      if (msg.type === "http") {
+        const res = onHttp
+          ? await onHttp(msg)
+          : { ok: false, error: "no mock MCP handler" };
+        ws.send(JSON.stringify({ type: "result", id: msg.id, ...res }));
+      }
+    });
+  });
+}
+
+test("Unit: governance verdict parser, MCP URL guard, and protocol text validator", () => {
+  assert.equal(parseBlindVerdict("PASS").status, VERDICT.PASS);
+  assert.equal(
+    parseBlindVerdict("Audited all files. Zero [HARD CONSTRAINT] issues.\n\nVERDICT: PASS").status,
+    VERDICT.PASS,
+  );
+  assert.equal(
+    parseBlindVerdict("VERDICT: REWORK\n1. [HARD CONSTRAINT] Beam stress exceeds limit.").status,
+    VERDICT.REWORK,
+  );
+  assert.equal(parseBlindVerdict("Looks mostly okay but double check table 2.").status, VERDICT.REWORK);
+
+  const servers = [{ name: "apps", url: "http://127.0.0.1:8000/mcp/" }];
+  assert.equal(isAllowedMcpUrl("http://127.0.0.1:8000/mcp/", servers), true);
+  assert.equal(isAllowedMcpUrl("http://127.0.0.1:8000/mcp/sub", servers), true);
+  assert.equal(isAllowedMcpUrl("http://127.0.0.1:8000/mcp/../secret", servers), false);
+  assert.equal(isAllowedMcpUrl("http://127.0.0.1:8000/mcp/%2fsecret", servers), false);
+  assert.equal(isAllowedMcpUrl("https://evil.example.com/mcp/", servers), false);
+
+  assert.equal(requiredText("ls -la", "command"), "ls -la");
+  assert.throws(() => requiredText("", "command"));
+  assert.throws(() => requiredText("bad\0cmd", "command"));
+  assert.throws(() => requiredText("\uD800", "command"));
+});
+
+test("E2E 1: Direct mode smoke task (write_file + edit_file + read_file + bash + usage)", async () => {
+  const mockLlm = await startMockLlm((body, turn, _req, res) => {
+    if (turn === 1) {
+      return sendSse(res, {
+        toolCalls: [{ name: "write_file", args: { path: "/app/hello.txt", content: "hello draft" } }],
+      });
+    }
+    if (turn === 2) {
+      return sendSse(res, {
+        toolCalls: [{ name: "edit_file", args: { path: "/app/hello.txt", old_text: "draft", new_text: "world" } }],
+      });
+    }
+    if (turn === 3) {
+      return sendSse(res, {
+        toolCalls: [
+          { name: "read_file", args: { path: "/app/hello.txt" } },
+          { name: "bash", args: { command: "echo verified" } },
+        ],
+      });
+    }
+    return sendSse(res, { content: "Delivered /app/hello.txt with verified content: hello world." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "claude-opus-5-5", baseUrl: mockLlm.url, apiKey: "dummy-local-token", retryWaitsMs: [10] }),
+    solveOpts: { mode: "auto" },
+  });
+
+  try {
+    const { outcome, vfs, usages } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Write 'hello world' to /app/hello.txt", limits: { agent_timeout_sec: 180 } },
+    });
+    assert.equal(outcome.type, "done");
+    assert.match(outcome.final_message, /hello world/);
+    assert.equal(vfs.get("/app/hello.txt")?.toString("utf8"), "hello world");
+    assert.equal(usages.length, 4);
+    // Verify Claude prompt cache_control breakpoints were applied automatically
+    assert.equal(Array.isArray(mockLlm.requests[0].messages[0].content), true);
+    assert.equal(mockLlm.requests[0].messages[0].content[0].cache_control?.type, "ephemeral");
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("E2E 2: Streamable HTTP MCP direct mode (SSE response + Mcp-Session-Id + tools/call)", async () => {
+  const seenHeaders = [];
+  const mockLlm = await startMockLlm((body, turn, _req, res) => {
+    const toolNames = (body.tools || []).map((t) => t.function.name);
+    if (turn === 1) {
+      assert.ok(toolNames.includes("apps__get_secret_code"), `expected apps__get_secret_code in ${toolNames}`);
+      return sendSse(res, {
+        toolCalls: [{ name: "apps__get_secret_code", args: { unit: "A1" } }],
+      });
+    }
+    const lastTool = body.messages.at(-1);
+    assert.match(lastTool.content, /CODE-7749/);
+    return sendSse(res, { content: "Verified MCP code for unit A1: CODE-7749." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-neon", baseUrl: mockLlm.url, apiKey: "dummy-local-token", retryWaitsMs: [10] }),
+    solveOpts: { mode: "direct" },
+  });
+
+  try {
+    const { outcome } = await runMockEvaluator({
+      port: srv.port,
+      task: {
+        instruction: "Query unit A1 code from the MCP server.",
+        mcp_servers: [{ name: "apps", url: "http://127.0.0.1:8000/mcp/", transport: "streamable-http" }],
+      },
+      onHttp: (req) => {
+        seenHeaders.push(req.headers);
+        const rpc = JSON.parse(Buffer.from(req.body_b64 || "", "base64").toString("utf8"));
+        if (rpc.method === "initialize") {
+          const payload = JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18" } });
+          return { ok: true, status: 200, headers: { "Mcp-Session-Id": "sess-42" }, body_b64: Buffer.from(payload).toString("base64"), truncated: false };
+        }
+        if (rpc.method === "notifications/initialized") {
+          return { ok: true, status: 202, headers: {}, body_b64: "", truncated: false };
+        }
+        if (rpc.method === "tools/list") {
+          const sse = `event: message\ndata: ${JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              tools: [{ name: "get_secret_code", description: "Fetch code for a unit", inputSchema: { type: "object", properties: { unit: { type: "string" } }, required: ["unit"] } }],
+            },
+          })}\n\n`;
+          return { ok: true, status: 200, headers: { "Content-Type": "text/event-stream" }, body_b64: Buffer.from(sse).toString("base64"), truncated: false };
+        }
+        if (rpc.method === "tools/call") {
+          assert.equal(req.headers["Mcp-Session-Id"], "sess-42");
+          assert.equal(req.headers["MCP-Protocol-Version"], "2025-06-18");
+          const out = JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "CODE-7749" }] } });
+          return { ok: true, status: 200, headers: {}, body_b64: Buffer.from(out).toString("base64"), truncated: false };
+        }
+        return { ok: false, error: `unexpected method ${rpc.method}` };
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.match(outcome.final_message, /CODE-7749/);
+    assert.ok(seenHeaders.length >= 4);
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("E2E 3: Large MCP catalog (>120 paginated tools) auto-switches to mcp_find + mcp_call", async () => {
+  const mockLlm = await startMockLlm((body, turn, _req, res) => {
+    const toolNames = (body.tools || []).map((t) => t.function.name);
+    assert.ok(toolNames.includes("mcp_find"), "expected mcp_find in catalog mode");
+    assert.ok(toolNames.includes("mcp_call"), "expected mcp_call in catalog mode");
+    assert.ok(toolNames.length <= 10, `catalog mode should keep tool count lean, got ${toolNames.length}`);
+
+    if (turn === 1) {
+      return sendSse(res, { toolCalls: [{ name: "mcp_find", args: { query: "clash" } }] });
+    }
+    if (turn === 2) {
+      assert.match(body.messages.at(-1).content, /cad_check_clash/);
+      return sendSse(res, {
+        toolCalls: [{ name: "mcp_call", args: { server: "world", tool: "cad_check_clash", arguments: { model: "hall.ifc" } } }],
+      });
+    }
+    assert.match(body.messages.at(-1).content, /0 clashes/);
+    return sendSse(res, { content: "CAD clash check passed: 0 clashes." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-neon", baseUrl: mockLlm.url, apiKey: "dummy-local-token", retryWaitsMs: [10] }),
+    solveOpts: { mode: "direct" },
+  });
+
+  try {
+    const page1 = Array.from({ length: 80 }, (_, i) => ({ name: `generic_tool_${i}`, description: "Helper", inputSchema: { type: "object", properties: {} } }));
+    const page2 = [
+      ...Array.from({ length: 60 }, (_, i) => ({ name: `sheet_tool_${i}`, description: "Sheet op", inputSchema: { type: "object", properties: {} } })),
+      { name: "cad_check_clash", description: "Run 3D MEP clash check", inputSchema: { type: "object", properties: { model: { type: "string" } }, required: ["model"] } },
+    ];
+
+    const { outcome } = await runMockEvaluator({
+      port: srv.port,
+      task: {
+        instruction: "Check 3D clashes for hall.ifc.",
+        mcp_servers: [{ name: "world", url: "http://127.0.0.1:9000/mcp/", transport: "streamable-http" }],
+      },
+      onHttp: (req) => {
+        const rpc = JSON.parse(Buffer.from(req.body_b64 || "", "base64").toString("utf8"));
+        if (rpc.method === "initialize") {
+          return { ok: true, status: 200, headers: {}, body_b64: Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18" } })).toString("base64"), truncated: false };
+        }
+        if (rpc.method === "notifications/initialized") {
+          return { ok: true, status: 202, headers: {}, body_b64: "", truncated: false };
+        }
+        if (rpc.method === "tools/list") {
+          const result = rpc.params?.cursor === "p2" ? { tools: page2 } : { tools: page1, nextCursor: "p2" };
+          return { ok: true, status: 200, headers: {}, body_b64: Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result })).toString("base64"), truncated: false };
+        }
+        if (rpc.method === "tools/call") {
+          return { ok: true, status: 200, headers: {}, body_b64: Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "0 clashes" }] } })).toString("base64"), truncated: false };
+        }
+        return { ok: false, error: "unexpected" };
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.match(outcome.final_message, /0 clashes/);
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("E2E 4: Full DSH-PMD 3-stage hard governance (Architect -> Buggy Worker -> Blind PMD Reject -> Rework -> PMD PASS)", async () => {
+  const phasesObserved = [];
+  const mockLlm = await startMockLlm((body, turn, _req, res) => {
+    const sys = typeof body.messages[0].content === "string"
+      ? body.messages[0].content
+      : body.messages[0].content[0].text;
+    const toolNames = (body.tools || []).map((t) => t.function.name);
+
+    // Stage 1: Architect (read-only)
+    if (sys.includes("Lead Engineering Architect")) {
+      phasesObserved.push("architect");
+      assert.equal(toolNames.includes("write_file"), false, "Architect must be read-only");
+      if (body.messages.length === 2) {
+        return sendSse(res, { toolCalls: [{ name: "read_file", args: { path: "/app/spec.txt" } }] });
+      }
+      return sendSse(res, {
+        content: "1. Deliverables: /app/design.txt\n3. Hard Constraints (G=1): safety_factor >= 1.50\n4. Objective: minimize weight",
+      });
+    }
+
+    // Stage 3/5: PMD Blind Verifier (fresh context, read-only, Veil of Ignorance)
+    if (sys.includes("Independent PMD Quality Director")) {
+      phasesObserved.push("pmd_verify");
+      assert.equal(toolNames.includes("write_file"), false, "PMD Verifier must be read-only");
+      // Veil of Ignorance check: must NOT contain worker's internal tool history
+      const userPrompt = typeof body.messages[1].content === "string"
+        ? body.messages[1].content
+        : body.messages[1].content[0].text;
+      assert.match(userPrompt, /Frozen Engineering Acceptance Contract/);
+      if (body.messages.length === 2) {
+        return sendSse(res, { toolCalls: [{ name: "read_file", args: { path: "/app/design.txt" } }] });
+      }
+      const diskContent = msgText(body.messages.at(-1));
+      if (diskContent.includes("0.85")) {
+        return sendSse(res, {
+          content: "VERDICT: REWORK\n1. [HARD CONSTRAINT] /app/design.txt reports safety_factor=0.85 (< 1.50 required).",
+        });
+      }
+      return sendSse(res, { content: "Recomputed /app/design.txt: safety_factor=1.75 >= 1.50.\nVERDICT: PASS" });
+    }
+
+    // Stage 2 & 4: Specialist Worker
+    phasesObserved.push("worker");
+    const lastMsg = body.messages.at(-1);
+    const lastText = msgText(lastMsg);
+    if (lastText.includes("Independent PMD Blind Audit Rejected")) {
+      return sendSse(res, {
+        toolCalls: [{ name: "edit_file", args: { path: "/app/design.txt", old_text: "0.85", new_text: "1.75" } }],
+      });
+    }
+    if (lastMsg.role === "tool" && lastText.includes("edited /app/design.txt")) {
+      return sendSse(res, { content: "Fixed /app/design.txt: safety_factor=1.75 (>= 1.50 verified)." });
+    }
+    if (body.messages.length === 2) {
+      return sendSse(res, {
+        toolCalls: [{ name: "write_file", args: { path: "/app/design.txt", content: "safety_factor=0.85" } }],
+      });
+    }
+    return sendSse(res, { content: "Delivered /app/design.txt with initial design." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "claude-opus-5-5", baseUrl: mockLlm.url, apiKey: "dummy-local-token", retryWaitsMs: [10] }),
+    solveOpts: { mode: "auto", maxReworkRounds: 2 },
+  });
+
+  try {
+    const { outcome, vfs, logs } = await runMockEvaluator({
+      port: srv.port,
+      task: {
+        instruction: "Design beam per /app/spec.txt and write /app/design.txt.",
+        limits: { agent_timeout_sec: 21600 }, // 6-hour PLE task -> auto-routes to PMD governance!
+      },
+      files: { "/app/spec.txt": "Requirement: safety_factor >= 1.50" },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(vfs.get("/app/design.txt")?.toString("utf8"), "safety_factor=1.75");
+    assert.match(outcome.final_message, /1\.75/);
+    assert.ok(phasesObserved.includes("architect"));
+    assert.ok(phasesObserved.includes("worker"));
+    assert.ok(phasesObserved.filter((p) => p === "pmd_verify").length === 4); // 2 rounds * (read_file + verdict)
+    assert.ok(logs.some((l) => l.includes("verdict=REWORK")));
+    assert.ok(logs.some((l) => l.includes("verdict=PASS")));
+    assert.ok(logs.some((l) => l.includes("[DSH-Ledger]")));
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("E2E 5: ContextFull 400 triggers progressive compaction while preserving Claude thinking_blocks", async () => {
+  let sawContext400 = false;
+  const mockLlm = await startMockLlm((body, turn, _req, res) => {
+    if (turn === 1) {
+      return sendSse(res, {
+        thinkingBlocks: [{ type: "thinking", thinking: "deep analysis", signature: "sig_abc123" }],
+        toolCalls: [{ name: "read_file", args: { path: "/app/big.txt" } }],
+      });
+    }
+    if (turn === 2) {
+      sawContext400 = true;
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "prompt is too long: maximum context length exceeded" } }));
+      return;
+    }
+    // Turn 3 after compaction: tool output shortened, Claude thinking_blocks preserved intact!
+    const assistantMsg = body.messages.find((m) => m.role === "assistant");
+    assert.equal(assistantMsg.thinking_blocks?.[0]?.signature, "sig_abc123");
+    const toolMsg = body.messages.find((m) => m.role === "tool");
+    assert.match(msgText(toolMsg), /DSH tier/);
+    return sendSse(res, { content: "Recovered cleanly from context overflow." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "claude-opus-5-5", baseUrl: mockLlm.url, apiKey: "dummy-local-token", retryWaitsMs: [10] }),
+    solveOpts: { mode: "direct" },
+  });
+
+  try {
+    const { outcome } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Read /app/big.txt and summarize." },
+      files: { "/app/big.txt": "X".repeat(12_000) },
+    });
+    assert.equal(sawContext400, true);
+    assert.equal(outcome.type, "done");
+    assert.match(outcome.final_message, /Recovered cleanly/);
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("E2E 6: Cancel mid-stream immediately sends done with partial streamed summary", async () => {
+  let holdRes = null;
+  const mockLlm = await startMockLlm((_body, _turn, _req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Partial verified progress on /app/out.md" } }] })}\n\n`);
+    holdRes = res;
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-neon", baseUrl: mockLlm.url, apiKey: "dummy-local-token", retryWaitsMs: [10] }),
+    solveOpts: { mode: "direct" },
+  });
+
+  try {
+    const { outcome } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Long task that gets cancelled." },
+      onConnected: (ws) => {
+        setTimeout(() => {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify({ type: "cancel", reason: "timeout" }));
+          }
+        }, 250);
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.match(outcome.final_message, /Partial verified progress/);
+  } finally {
+    holdRes?.end();
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("Unit: full 4-tier DSH progressive compaction (T1 write_file/tool -> T2 prose -> T3 4-field anchor -> T4 recent cap)", () => {
+  const msgs = [
+    { role: "system", content: "sys" },
+    { role: "user", content: "task" },
+    { role: "assistant", content: "A".repeat(1500), tool_calls: [{ id: "w1", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "/tmp/big.py", content: "x = 1\n".repeat(1000) }) } }] },
+    { role: "tool", tool_call_id: "w1", content: "R0_" + "B".repeat(4000) },
+    ...Array.from({ length: 10 }, (_, i) => ([
+      { role: "assistant", content: "P".repeat(1200), tool_calls: [{ id: `t${i}`, type: "function", function: { name: "bash", arguments: `{"command":"echo ${i}"}` } }] },
+      { role: "tool", tool_call_id: `t${i}`, content: `R${i}_` + "C".repeat(i >= 7 ? 9000 : 4000) },
+    ])).flat(),
+  ];
+  const r = compactMessagesProgressive(msgs, { keepRecent: 6, charBudget: 18_000 });
+  assert.equal(r.compacted, true);
+  assert.deepEqual(r.tiersApplied, [1, 2, 3, 4]);
+  assert.equal(msgs[0].content, "sys");
+  assert.equal(msgs[1].content, "task");
+  assert.match(msgs[2].content, /DSH Tier-3 Context Compaction Anchor/);
+  assert.match(msgs[2].content, /\/tmp\/big\.py/);
+  assert.ok(msgs.length <= 10, `expected Tier-3 fold to shrink message count, got ${msgs.length}`);
+  assert.ok(r.afterChars < r.beforeChars * 0.4, `expected >60% char reduction, got ${r.beforeChars}->${r.afterChars}`);
+});
+
+test("E2E 7: Zero-Token Machine Hard-Gate overrides optimistic LLM PASS when deliverable is corrupt", async () => {
+  let auditCalls = 0;
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, { content: "1. Deliverables: /app/solution.py\n3. Hard Constraints: valid syntax" });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      // Simulate an overly optimistic LLM verifier that says PASS even when Machine Preflight found a syntax error!
+      return sendSse(res, { content: "VERDICT: PASS" });
+    }
+    const lastText = msgText(body.messages.at(-1));
+    if (lastText.includes("enforced by DSH Machine Hard-Gate")) {
+      return sendSse(res, {
+        toolCalls: [{ name: "write_file", args: { path: "/app/solution.py", content: "print('fixed')\n" } }],
+      });
+    }
+    if (body.messages.at(-1).role === "tool" && lastText.includes("wrote 15 bytes")) {
+      return sendSse(res, { content: "Fixed /app/solution.py syntax error cleanly." });
+    }
+    if (body.messages.length === 2) {
+      return sendSse(res, {
+        toolCalls: [{ name: "write_file", args: { path: "/app/solution.py", content: "print('broken'\n" } }],
+      });
+    }
+    return sendSse(res, { content: "Wrote /app/solution.py." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-neon", baseUrl: mockLlm.url, apiKey: "dummy-local-token", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 2, fastReject: false },
+  });
+
+  try {
+    const { outcome, vfs, logs } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Write /app/solution.py", limits: { agent_timeout_sec: 21600 } },
+      onExec: (cmd, memFs) => {
+        if (cmd.includes("__DSH_AUDIT_EOF__")) {
+          auditCalls += 1;
+          const content = memFs.get("/app/solution.py")?.toString("utf8") || "";
+          const broken = !content.includes("fixed");
+          const report = {
+            workdir: "/app",
+            audited: [{ path: "/app/solution.py", exists: true, kind: "file", size_bytes: content.length, issues: broken ? ["Python syntax error: unterminated ("] : [] }],
+            hard_failures: broken ? ["/app/solution.py: Python syntax error: unterminated ("] : [],
+          };
+          return { exit_code: 0, output: JSON.stringify(report), truncated: false, timed_out: false };
+        }
+        return { exit_code: 0, output: "ok", truncated: false, timed_out: false };
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(auditCalls, 2);
+    assert.equal(vfs.get("/app/solution.py")?.toString("utf8"), "print('fixed')\n");
+    assert.ok(logs.some((l) => l.includes("Machine Hard-Gate overrode PASS -> REWORK")));
+    assert.match(outcome.final_message, /Fixed \/app\/solution\.py/);
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("Unit: candidate path extraction + Kaggle Writeup SVG/Markdown chart generator on real dev_set.yaml", () => {
+  const paths = collectCandidatePaths({
+    touchedFiles: ["/app/out/report.docx"],
+    contractText: "Deliver /filesystem/proj/output/submission.zip and /app/files/model.ifc",
+    workerSummary: "Ignore https://example.com/bad and keep /app/out/calc.xlsx.",
+  });
+  assert.ok(paths.includes("/app/out/report.docx"));
+  assert.ok(paths.includes("/filesystem/proj/output/submission.zip"));
+  assert.ok(paths.includes("/app/files/model.ifc"));
+  assert.ok(paths.includes("/app/out/calc.xlsx"));
+  assert.equal(paths.some((p) => p.includes("example.com")), false);
+
+  const realDevSet = path.resolve("../ple/eval/dev_set.yaml");
+  const devMap = parseDevSetYaml(fs.readFileSync(realDevSet, "utf8"));
+  assert.equal(devMap.size, 29, "should parse all 29 official PLE dev tasks");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-ple-report-"));
+  try {
+    const fakeResults = {
+      submission: "planto",
+      model: "google-cloud/claude-opus-5-5",
+      judge_model: "claude-opus-5-5",
+      date: "2026-12-12T00:00:00Z",
+      tasks: [
+        { id: "wind-diaphragm-shear", score: 0.88, measured: true, status: "ok", kind: "ok", seconds: 1400, tokens: { input: 6_000_000, cache: 4_800_000, output: 120_000 } },
+        { id: "data-hall-mep-routing", score: 0.36, measured: true, status: "ok", kind: "ok", seconds: 4200, tokens: { input: 18_000_000, cache: 14_000_000, output: 350_000 } },
+        { id: "foundation-strategy", score: 0.74, measured: true, status: "ok", kind: "ok", seconds: 2500, tokens: { input: 10_000_000, cache: 8_000_000, output: 200_000 } },
+        { id: "lv-cable-sizing", score: 0.61, measured: true, status: "ok", kind: "ok", seconds: 2100, tokens: { input: 9_000_000, cache: 7_200_000, output: 180_000 } },
+      ],
+    };
+    const resFile = path.join(tmpDir, "results.json");
+    fs.writeFileSync(resFile, JSON.stringify(fakeResults), "utf8");
+    const out = generateReport({ resultsPath: resFile, devSetPath: realDevSet, outDir: path.join(tmpDir, "charts") });
+    const scoreSvg = fs.readFileSync(out.scoreSvgPath, "utf8");
+    const failSvg = fs.readFileSync(out.failSvgPath, "utf8");
+    const md = fs.readFileSync(out.mdPath, "utf8");
+
+    assert.match(scoreSvg, /^<\?xml.*<svg/s);
+    assert.match(scoreSvg, /G=0 Hard-Constraint Cap/);
+    assert.match(failSvg, /Outcome &amp; Failure Buckets/);
+    assert.match(md, /Structural engineering/);
+    assert.match(md, /data-hall-mep-routing/);
+    assert.equal(out.analysis.summary.taskCount, 4);
+
+    // Cross-model comparison test (15-pt Stage 1 rubric)
+    const resFileB = path.join(tmpDir, "results-b.json");
+    const fakeResultsB = {
+      ...fakeResults,
+      model: "google-cloud/gemini-3.8-flash",
+      tasks: fakeResults.tasks.map((t) => ({ ...t, score: Math.max(0.2, t.score - 0.12) })),
+    };
+    fs.writeFileSync(resFileB, JSON.stringify(fakeResultsB), "utf8");
+    const cmp = generateComparisonReport({
+      resultsPaths: [resFile, resFileB],
+      devSetPath: realDevSet,
+      outDir: path.join(tmpDir, "cmp"),
+    });
+    const cmpSvg = fs.readFileSync(cmp.svgPath, "utf8");
+    const cmpMd = fs.readFileSync(cmp.mdPath, "utf8");
+    assert.match(cmpSvg, /Cross-Model Generalizability Comparison/);
+    assert.match(cmpMd, /gemini-3\.8-flash/);
+    assert.match(cmpMd, /claude-opus-5-5/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("E2E 8: Multimodal view_image loads PNG drawing as image_url block cleanly", async () => {
+  // Minimal valid 1x1 PNG bytes
+  const tinyPng = Buffer.from(
+    "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc000000301010018dd8d5b0000000049454e44ae426082",
+    "hex",
+  );
+  let sawImageUrl = false;
+  const mockLlm = await startMockLlm((body, turn, _req, res) => {
+    if (turn === 1) {
+      return sendSse(res, { toolCalls: [{ name: "view_image", args: { path: "/app/sheet1.png" } }] });
+    }
+    const imgUserMsg = body.messages.find(
+      (m) => m.role === "user" && Array.isArray(m.content) && m.content.some((p) => p?.type === "image_url"),
+    );
+    if (imgUserMsg) {
+      const part = imgUserMsg.content.find((p) => p?.type === "image_url");
+      assert.match(part.image_url.url, /^data:image\/png;base64,/);
+      sawImageUrl = true;
+    }
+    return sendSse(res, { content: "Inspected /app/sheet1.png drawing visually." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-neon", baseUrl: mockLlm.url, apiKey: "dummy-local-token", retryWaitsMs: [10] }),
+    solveOpts: { mode: "direct" },
+  });
+
+  try {
+    const vfs = { "/app/sheet1.png": tinyPng };
+    const ws = new WebSocket(`ws://127.0.0.1:${srv.port}`);
+    const outcome = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { ws.close(); reject(new Error("timeout")); }, 10_000);
+      ws.on("open", () => {
+        ws.send(JSON.stringify({
+          type: "task",
+          protocol: 1,
+          session: "img-test",
+          instruction: "Inspect /app/sheet1.png",
+          workdir: "/app",
+          limits: { agent_timeout_sec: 180, exec_timeout_sec: 600, max_output_bytes: 100000, max_write_bytes: 10000000 },
+          mcp_servers: [],
+        }));
+      });
+      ws.on("message", (raw) => {
+        const m = JSON.parse(String(raw));
+        if (m.type === "read_file") {
+          const buf = vfs[m.path];
+          ws.send(JSON.stringify({ type: "result", id: m.id, ok: Boolean(buf), content_b64: buf?.toString("base64") || "", size: buf?.length || 0, truncated: false }));
+        } else if (m.type === "done" || m.type === "error") {
+          clearTimeout(timer);
+          ws.close();
+          resolve(m);
+        }
+      });
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(sawImageUrl, true);
+    assert.match(outcome.final_message, /sheet1\.png/);
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("Unit: DSH Office DAG cycle guard, complexity classifier, tri-state JSON verdict, effort ladder & node leases", async () => {
+  // DAG resolution & cycle breaking
+  const dag = resolveSpecialistDag([
+    { id: "solver", name: "FEA Engineer", title: "Structural", deliverable: "/app/results.json", after: [] },
+    { id: "reporter", name: "QA Writer", title: "Docs", deliverable: "/app/report.md", after: ["FEA Engineer", "unknown_ref", "reporter"] },
+  ]);
+  assert.equal(dag.length, 2);
+  assert.deepEqual(dag[0].deps, []);
+  assert.deepEqual(dag[1].deps, ["solver"]);
+
+  const cyclic = resolveSpecialistDag([
+    { id: "a", name: "A", deliverable: "/app/a.txt", after: ["b"] },
+    { id: "b", name: "B", deliverable: "/app/b.txt", after: ["a"] },
+  ]);
+  assert.deepEqual(cyclic[0].deps, [], "cycle guard must break dependency cycles safely");
+  assert.deepEqual(cyclic[1].deps, []);
+
+  // Zero-token complexity classifier
+  const cplx = classifyTaskComplexity("Phase 1: run FEA solver.py to compute forces. Phase 2: write report.docx and summary.xlsx.");
+  assert.equal(cplx.suggestMultiSpecialist, true);
+  assert.ok(cplx.detectedFormats.includes("doc"));
+  assert.ok(cplx.detectedFormats.includes("sheet"));
+
+  // Tri-state JSON verdict + undecidable reason classifier
+  const vUndec = parseBlindVerdict(JSON.stringify({
+    closure: "undecidable",
+    comment: "Missing API key and login token for external portal",
+    openIssues: ["401 unauthorized"],
+  }));
+  assert.equal(vUndec.closure, CLOSURE.UNDECIDABLE);
+  assert.equal(vUndec.status, VERDICT.UNDECIDABLE);
+  assert.equal(vUndec.undecidableReason, "need_credential");
+
+  // Same-model reasoning effort escalation ladder
+  assert.equal(nextHigherEffort("medium"), "high");
+  assert.equal(nextHigherEffort("high"), "max");
+  assert.equal(nextHigherEffort("max"), null);
+
+  // Contract JSON extraction (deliverables + compiled checks + specialists)
+  const contract = freezeEngineeringContract(`# Contract\n\`\`\`json\n${JSON.stringify({
+    deliverables: ["/app/out.csv"],
+    checks: [{ type: "required_columns", deliverable: "/app/out.csv", items: ["Member", "Ratio"] }],
+    specialists: [{ id: "s1", name: "Eng1", deliverable: "/app/out.csv", after: [] }],
+  })}\n\`\`\``);
+  assert.deepEqual(contract.deliverables, ["/app/out.csv"]);
+  assert.equal(contract.compiledChecks.length, 1);
+  assert.equal(contract.specialists.length, 1);
+
+  // Node Leases (acquire / double-claim block / expire / reap / re-acquire / release)
+  const state = new DshOfficeState(null, { persistToTask: false, workdir: "/app" });
+  const c1 = await state.acquireNodeLease("n1", { ttlMs: 1000, now: 10_000 });
+  assert.equal(c1.acquired, true);
+  const c2 = await state.acquireNodeLease("n1", { ttlMs: 1000, now: 10_500 });
+  assert.equal(c2.acquired, false);
+  assert.equal(c2.reason, "already_leased");
+  const expired = state.reapExpiredLeases(12_000);
+  assert.equal(expired.length, 1);
+  const c3 = await state.acquireNodeLease("n1", { ttlMs: 1000, now: 12_100 });
+  assert.equal(c3.acquired, true);
+  assert.equal(c3.lease.attempt, 2);
+  const rel = await state.releaseNodeLease("n1", c3.lease.leaseId, { status: "completed", now: 12_200 });
+  assert.equal(rel.released, true);
+});
+
+test("E2E 9: Programmatic Fast-Reject saves 100% LLM review tokens on broken deliverable & logs disagreement", async () => {
+  let verifierCalls = 0;
+  let auditCalls = 0;
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, { content: "1. Deliverables: /app/calc.py\n3. Hard Constraints: valid python syntax" });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      verifierCalls += 1;
+      return sendSse(res, { content: "VERDICT: PASS" });
+    }
+    const lastText = msgText(body.messages.at(-1));
+    if (lastText.includes("fast-rejected by DSH Programmatic QA")) {
+      return sendSse(res, {
+        toolCalls: [{ name: "write_file", args: { path: "/app/calc.py", content: "x = 42\nprint(x)\n" } }],
+      });
+    }
+    if (body.messages.at(-1).role === "tool" && lastText.includes("wrote 16 bytes")) {
+      return sendSse(res, { content: "Status: done\nFixed /app/calc.py syntax error cleanly." });
+    }
+    if (body.messages.length === 2) {
+      return sendSse(res, {
+        toolCalls: [{ name: "write_file", args: { path: "/app/calc.py", content: "x = (\n" } }],
+      });
+    }
+    return sendSse(res, { content: "Status: done\nDelivered /app/calc.py." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "claude-opus-5-5", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 2, fastReject: true },
+  });
+
+  try {
+    const { outcome, vfs, logs } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Write /app/calc.py", limits: { agent_timeout_sec: 21600 } },
+      onExec: (cmd, memFs) => {
+        if (cmd.includes("__DSH_AUDIT_EOF__")) {
+          auditCalls += 1;
+          const content = memFs.get("/app/calc.py")?.toString("utf8") || "";
+          const broken = !content.includes("42");
+          return {
+            exit_code: 0,
+            output: JSON.stringify({
+              workdir: "/app",
+              audited: [{ path: "/app/calc.py", exists: true, kind: "file", size_bytes: content.length, sha256: "a".repeat(64), issues: broken ? ["Python syntax error"] : [] }],
+              hard_failures: broken ? ["/app/calc.py: Python syntax error"] : [],
+            }),
+            truncated: false,
+            timed_out: false,
+          };
+        }
+        return { exit_code: 1, output: "no py", truncated: false, timed_out: false };
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(auditCalls, 2);
+    assert.equal(verifierCalls, 1, "Round 1 fast-rejected at 0 LLM review tokens; only clean Round 2 invoked PMD LLM");
+    assert.ok(logs.some((l) => l.includes("Programmatic Fast Review") && l.includes("0 LLM review tokens")));
+    const ledger = JSON.parse(vfs.get(DSH_LEDGER_PATH).toString("utf8"));
+    assert.equal(ledger.disagreements.length, 1, "Disagreement between worker self-report 'done' and hard failure must be logged");
+    assert.ok(vfs.has(DSH_HANDOFF_PATH), "handoff.md ledger must be persisted to /tmp/.dsh-office/handoff.md");
+    assert.ok(vfs.has(DSH_BLACKBOARD_PATH), "blackboard.md must be initialized in /tmp/.dsh-office/blackboard.md");
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("E2E 10: Multi-Specialist DAG (solver -> reporter) + Upstream Write Sovereignty Lock (UPSTREAM_LOCKED) + Three-Segment Handoff", async () => {
+  let sawUpstreamBlocked = false;
+  let sawThreeSegmentHandoff = false;
+
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, {
+        content: `1. Deliverables: /app/forces.json, /app/memo.md\n\`\`\`json\n${JSON.stringify({
+          deliverables: ["/app/forces.json", "/app/memo.md"],
+          specialists: [
+            { id: "solver", name: "Structural Analyst", title: "FEA Engineer", deliverable: "/app/forces.json", task: "Compute forces into /app/forces.json", after: [] },
+            { id: "reporter", name: "Technical Writer", title: "Report Engineer", deliverable: "/app/memo.md", task: "Write memo into /app/memo.md using locked /app/forces.json", after: ["solver"] },
+          ],
+        })}\n\`\`\``,
+      });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      return sendSse(res, { content: "VERDICT: PASS" });
+    }
+    // Specialist 1: Structural Analyst
+    if (sys.includes("Structural Analyst")) {
+      if (body.messages.length === 2) {
+        return sendSse(res, {
+          toolCalls: [{ name: "write_file", args: { path: "/app/forces.json", content: JSON.stringify({ shear_kips: 120.5 }) } }],
+        });
+      }
+      return sendSse(res, { content: "Status: done\nWrote verified shear forces to /app/forces.json." });
+    }
+    // Specialist 2: Technical Writer (tries to overwrite upstream locked /app/forces.json -> must be blocked!)
+    if (sys.includes("Technical Writer")) {
+      const userPrompt = msgText(body.messages[1]);
+      if (userPrompt.includes("Upstream Three-Segment Handoff") && userPrompt.includes("Structural Analyst")) {
+        sawThreeSegmentHandoff = true;
+      }
+      if (body.messages.length === 2) {
+        return sendSse(res, {
+          toolCalls: [{ name: "write_file", args: { path: "/app/forces.json", content: "{\"tampered\":true}" } }],
+        });
+      }
+      const lastTool = msgText(body.messages.at(-1));
+      if (lastTool.includes("State Sovereignty") && lastTool.includes("Structural Analyst")) {
+        sawUpstreamBlocked = true;
+        return sendSse(res, {
+          toolCalls: [{ name: "write_file", args: { path: "/app/memo.md", content: "# Engineering Memo\nVerified shear = 120.5 kips." } }],
+        });
+      }
+      return sendSse(res, { content: "Status: done\nWrote /app/memo.md without modifying locked upstream forces." });
+    }
+    return sendSse(res, { content: "Done." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "claude-opus-5-5", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 1, multiSpecialist: true },
+  });
+
+  try {
+    const { outcome, vfs } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Compute /app/forces.json then write /app/memo.md.", limits: { agent_timeout_sec: 21600 } },
+      onExec: (cmd, memFs) => {
+        if (cmd.includes("__DSH_AUDIT_EOF__")) {
+          const audited = [];
+          for (const p of ["/app/forces.json", "/app/memo.md"]) {
+            if (memFs.has(p)) {
+              audited.push({ path: p, exists: true, kind: "file", size_bytes: memFs.get(p).length, sha256: "b".repeat(64), issues: [] });
+            }
+          }
+          return { exit_code: 0, output: JSON.stringify({ workdir: "/app", audited, hard_failures: [] }), truncated: false, timed_out: false };
+        }
+        return { exit_code: 1, output: "no py", truncated: false, timed_out: false };
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(sawThreeSegmentHandoff, true, "Downstream specialist must receive Three-Segment Handoff from upstream");
+    assert.equal(sawUpstreamBlocked, true, "DSH File Broker must block downstream overwrite of locked upstream deliverable");
+    assert.equal(vfs.get("/app/forces.json")?.toString("utf8"), JSON.stringify({ shear_kips: 120.5 }), "Upstream deliverable must stay untampered");
+    assert.match(vfs.get("/app/memo.md")?.toString("utf8") || "", /120\.5 kips/);
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("E2E 11: Pre-Write WAL + Automatic CAS G=1 Regression Rollback restores verified file when optimization breaks it", async () => {
+  let verifierRound = 0;
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, { content: "1. Deliverables: /app/design.py\n4. Objective: optimize weight" });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      verifierRound += 1;
+      if (verifierRound === 1) {
+        return sendSse(res, { content: "VERDICT: REWORK\n1. [OPTIMIZATION] Try reducing beam weight while keeping syntax valid." });
+      }
+      return sendSse(res, { content: "VERDICT: PASS" });
+    }
+    const lastText = msgText(body.messages.at(-1));
+    if (lastText.includes("[OPTIMIZATION]")) {
+      // Simulate worker breaking syntax during O' optimization!
+      return sendSse(res, {
+        toolCalls: [{ name: "write_file", args: { path: "/app/design.py", content: "BROKEN_SYNTAX(\n" } }],
+      });
+    }
+    if (body.messages.at(-1).role === "tool" && lastText.includes("wrote 15 bytes")) {
+      return sendSse(res, { content: "Status: done\nAttempted optimization." });
+    }
+    if (body.messages.length === 2) {
+      return sendSse(res, {
+        toolCalls: [{ name: "write_file", args: { path: "/app/design.py", content: "VALID_G1 = True\n" } }],
+      });
+    }
+    return sendSse(res, { content: "Status: done\nWrote compliant G=1 baseline /app/design.py." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "claude-opus-5-5", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 2, fastReject: true },
+  });
+
+  try {
+    const { outcome, vfs, logs } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Design /app/design.py", limits: { agent_timeout_sec: 21600 } },
+      onExec: (cmd, memFs) => {
+        if (cmd.includes("__DSH_AUDIT_EOF__")) {
+          const content = memFs.get("/app/design.py")?.toString("utf8") || "";
+          const broken = content.includes("BROKEN_SYNTAX");
+          return {
+            exit_code: 0,
+            output: JSON.stringify({
+              workdir: "/app",
+              audited: [{ path: "/app/design.py", exists: true, kind: "file", size_bytes: content.length, sha256: "c".repeat(64), issues: broken ? ["Python syntax error"] : [] }],
+              hard_failures: broken ? ["/app/design.py: Python syntax error"] : [],
+            }),
+            truncated: false,
+            timed_out: false,
+          };
+        }
+        return { exit_code: 1, output: "fallback to protocol CAS", truncated: false, timed_out: false };
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.ok(logs.some((l) => l.includes("CAS Regression Rollback")), "Must automatically trigger CAS rollback when rework breaks G=1");
+    assert.equal(vfs.get("/app/design.py")?.toString("utf8"), "VALID_G1 = True\n", "Verified G=1 baseline must be restored from CAS");
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("Unit: 4-Tier Progressive Compaction WITH Disk Spill preserves full outputs under /tmp/.dsh-office/tool-cache/", async () => {
+  const spilled = new Map();
+  const msgs = [
+    { role: "system", content: "sys" },
+    { role: "user", content: "task" },
+    ...Array.from({ length: 8 }, (_, i) => ([
+      { role: "assistant", content: "A".repeat(1200), tool_calls: [{ id: `c${i}`, type: "function", function: { name: "bash", arguments: `{"command":"run ${i}"}` } }] },
+      { role: "tool", tool_call_id: `c${i}`, content: `OUT_${i}_` + "Z".repeat(5000) },
+    ])).flat(),
+  ];
+  const res = await compactMessagesProgressiveAsync(msgs, {
+    keepRecent: 6,
+    charBudget: 18_000,
+    spillFn: async (idx, content) => {
+      const p = `${DSH_TOOL_CACHE_DIR}/step-${String(idx).padStart(3, "0")}-test.txt`;
+      spilled.set(p, content);
+      return p;
+    },
+  });
+  assert.equal(res.compacted, true);
+  assert.ok(res.spilledFiles.length >= 2, "Oversized tool outputs must be spilled to tool-cache");
+  assert.ok(spilled.size >= 2);
+  const recentTool = msgs.find((m) => m.role === "tool" && String(m.content).includes(DSH_TOOL_CACHE_DIR));
+  assert.ok(recentTool, "Compacted tool output must embed exact read_file pointer to tool-cache");
+});
+
+test("Unit: Compiled Contract Machine Checks (headings, columns, keys, zip entries) compile cleanly into Python preflight", () => {
+  const checks = compileContractMachineChecks([
+    { type: "required_headings", deliverable: "/app/report.md", items: ["Executive Summary", "Calculations"] },
+    { type: "required_columns", deliverable: "/app/bom.csv", items: ["Item", "Qty", "Cost"] },
+    { type: "required_keys", deliverable: "/app/summary.json", items: ["dc_max", "feasible"] },
+    { type: "min_rows", deliverable: "/app/bom.csv", minRows: 5 },
+    { type: "required_zip_entries", deliverable: "/app/submission.zip", items: ["calculations.xlsx", "memo.pdf"] },
+  ]);
+  assert.equal(checks.length, 5);
+  const py = buildMachineAuditPython(["/app/report.md", "/app/bom.csv", "/app/summary.json", "/app/submission.zip"], "/app", checks);
+  assert.match(py, /required_headings/);
+  assert.match(py, /required_columns/);
+  assert.match(py, /required_keys/);
+  assert.match(py, /required_zip_entries/);
+});

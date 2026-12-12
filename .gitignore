@@ -1,0 +1,7 @@
+# Local secrets & dev files (never commit API keys or build artifacts)
+*.env
+.env.*
+node_modules/
+runs/
+report-out/
+.DS_Store
