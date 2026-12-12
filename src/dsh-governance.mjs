@@ -415,6 +415,7 @@ export async function compactMessagesProgressiveAsync(messages, opts = {}) {
   const keepRecent = Math.max(4, Number(opts.keepRecent ?? 8));
   const rawBudget = Math.max(18_000, Number(opts.charBudget ?? 128_000));
   const forceHard = Boolean(opts.forceHard);
+  const allowTier3 = opts.allowTier3 !== false;
   const hysteresisRatio = Number(opts.hysteresisRatio ?? 0.68);
   const spillFn = typeof opts.spillFn === "function" ? opts.spillFn : null;
 
@@ -520,13 +521,13 @@ export async function compactMessagesProgressiveAsync(messages, opts = {}) {
   }
   if (t1Changed) tiersApplied.push(1);
 
-  // ---- Tier 2: Tighten older tool outputs (>520) & verbose older assistant prose (>900) ----
+  // ---- Tier 2: Tighten older tool outputs (>520, only spill >1200 to keep tool-cache tidy) & verbose older assistant prose (>900) ----
   if (forceHard || totalMessageChars(messages) > charBudget) {
     let t2Changed = false;
     for (let i = 2; i < keepFrom && (forceHard || totalMessageChars(messages) > charBudget); i += 1) {
       const m = messages[i];
       if (m?.role === "tool" && typeof m.content === "string" && m.content.length > 520) {
-        const cachePath = await maybeSpill(i, m.content);
+        const cachePath = m.content.length > 1200 ? await maybeSpill(i, m.content) : null;
         m.content = headTailExcerpt(m.content, 200, 200, "tier 2", cachePath);
         trimmedCount += 1;
         t2Changed = true;
@@ -539,8 +540,8 @@ export async function compactMessagesProgressiveAsync(messages, opts = {}) {
     if (t2Changed) tiersApplied.push(2);
   }
 
-  // ---- Tier 3: Structured 4-field State Digest folding completed early turns (keep [0], [1], and last >=6 msgs) ----
-  if ((forceHard || totalMessageChars(messages) > charBudget) && messages.length > 10) {
+  // ---- Tier 3: Structured 4-field State Digest folding completed early turns (ONLY when allowTier3 is true & still over budget) ----
+  if (allowTier3 && (forceHard || totalMessageChars(messages) > charBudget) && messages.length > 10) {
     let cutEnd = messages.length - 6;
     while (cutEnd > 3 && messages[cutEnd]?.role === "tool") cutEnd -= 1;
     if (cutEnd > 3) {
@@ -548,6 +549,7 @@ export async function compactMessagesProgressiveAsync(messages, opts = {}) {
       const toolsUsed = [];
       const filesTouched = new Set();
       const issues = [];
+      const progressNotes = [];
       for (const m of folded) {
         if (Array.isArray(m?.tool_calls)) {
           for (const tc of m.tool_calls) {
@@ -561,6 +563,9 @@ export async function compactMessagesProgressiveAsync(messages, opts = {}) {
             }
           }
         }
+        if (m?.role === "assistant" && typeof m.content === "string" && m.content.trim().length > 40) {
+          progressNotes.push(m.content.trim().replace(/\s+/g, " ").slice(0, 220));
+        }
         if (m?.role === "tool" && typeof m.content === "string" && /^(?:error:|exit code [1-9]|\[File Broker)/i.test(m.content.trim())) {
           issues.push(m.content.trim().slice(0, 120));
         }
@@ -568,9 +573,10 @@ export async function compactMessagesProgressiveAsync(messages, opts = {}) {
       const digest = [
         `[DSH Tier-3 Context Compaction Anchor · Folded ${folded.length} earlier turns to protect context & speed]`,
         `1. Actions executed: ${toolsUsed.length ? [...new Set(toolsUsed)].slice(0, 12).join(", ") : "analysis & reasoning"} (${toolsUsed.length} tool calls)`,
-        `2. Files touched/read: ${filesTouched.size ? [...filesTouched].slice(0, 18).join(", ") : "(inspect workspace / /tmp via bash)"}`,
-        `3. Errors / open warnings: ${issues.length ? issues.slice(-4).join(" | ") : "(none)"}`,
-        `4. Source of truth: Disk ledger (${DSH_HANDOFF_PATH}), tool spill cache (${DSH_TOOL_CACHE_DIR}/), and saved scripts/files in /tmp & workspace are authoritative—reuse them instead of redoing work.`,
+        `2. Files touched/read: ${filesTouched.size ? [...filesTouched].slice(0, 18).join(", ") : "(inspect /tmp & workspace)"}`,
+        ...(progressNotes.length ? [`3. Verified intermediate progress: ${progressNotes.slice(-2).join(" || ")}`] : []),
+        `4. Errors / open warnings: ${issues.length ? issues.slice(-4).join(" | ") : "(none)"}`,
+        `5. DO NOT RESTART FROM SCRATCH: Prior scripts and parsed outputs in /tmp and ${DSH_TOOL_CACHE_DIR}/ are ALREADY complete—do NOT re-read ${DSH_HANDOFF_PATH} or re-parse raw source docs. Continue directly from the recent turns below and write your final workspace deliverables to disk.`,
       ].join("\n");
       messages.splice(2, cutEnd - 2, { role: "user", content: digest });
       trimmedCount += folded.length;

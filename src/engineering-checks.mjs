@@ -11,24 +11,50 @@ import path from "node:path";
 /**
  * Extract candidate deliverable paths from the frozen contract, specialist deliverables, worker summary, and tracked touched files.
  */
-export function collectCandidatePaths({ touchedFiles = [], contractText = "", contractDeliverables = [], workerSummary = "" }) {
+export function collectCandidatePaths({
+  touchedFiles = [],
+  contractText = "",
+  contractDeliverables = [],
+  workerSummary = "",
+  excludeInputPaths = [],
+}) {
   const seen = new Set();
-  const add = (p) => {
+  const normKey = (p) => String(p || "").replace(/\\/g, "/").replace(/\/+/g, "/").trim().toLowerCase();
+  const explicitSet = new Set((contractDeliverables || []).map(normKey).filter(Boolean));
+  const touchedSet = new Set(
+    (touchedFiles || [])
+      .map((p) => String(p || "").trim())
+      .filter((p) => p && !p.startsWith("/tmp/"))
+      .map(normKey),
+  );
+  const inputExcludeSet = new Set((excludeInputPaths || []).map(normKey).filter(Boolean));
+
+  const add = (p, { isExplicit = false } = {}) => {
     const clean = String(p || "").trim().replace(/^['"`(]+|['"`),.;:]+$/g, "");
     if (!clean || clean.length > 512 || clean.includes("\0") || clean.includes("..")) return;
     if (!clean.startsWith("/") && !clean.includes("/")) return;
     if (/^https?:\/\//i.test(clean) || clean.startsWith("//")) return;
     if (clean.startsWith("/tmp/.dsh-office/")) return;
+    const k = normKey(clean);
+    // Never audit untouched pre-existing read-only source/input files unless explicitly declared as deliverables or modified!
+    if (!isExplicit && !explicitSet.has(k) && !touchedSet.has(k)) {
+      if (inputExcludeSet.has(k)) return;
+      if (clean.startsWith("/tmp/")) return;
+    }
     seen.add(clean);
   };
 
-  for (const p of contractDeliverables || []) add(p);
-  for (const p of touchedFiles || []) add(p);
+  for (const p of contractDeliverables || []) add(p, { isExplicit: true });
+  for (const p of touchedFiles || []) {
+    if (!String(p || "").startsWith("/tmp/")) add(p, { isExplicit: true });
+  }
 
-  const pathRe = /(?:\/(?:app|filesystem|workspace|output|tmp)\/[A-Za-z0-9_.\-\/]+(?:\.[A-Za-z0-9]{1,8})?)/g;
-  for (const blob of [contractText, workerSummary]) {
+  // Only regex-scrape paths from text when explicit deliverables were not provided (or to catch newly created output paths),
+  // strictly filtering out pre-existing read-only input files and /tmp helper scripts.
+  const pathRe = /(?:\/(?:app|filesystem|workspace|output)\/[A-Za-z0-9_.\-\/]+(?:\.[A-Za-z0-9]{1,8})?)/g;
+  for (const blob of [workerSummary, ...(explicitSet.size === 0 ? [contractText] : [])]) {
     const matches = String(blob || "").match(pathRe) || [];
-    for (const m of matches) add(m);
+    for (const m of matches) add(m, { isExplicit: false });
   }
   return [...seen].slice(0, 60);
 }
@@ -494,9 +520,22 @@ __DSH_AUDIT_EOF__`;
  */
 export async function runMachineDeliverableAudit(
   session,
-  { touchedFiles = [], contractText = "", contractDeliverables = [], compiledChecks = [], workerSummary = "" },
+  {
+    touchedFiles = [],
+    contractText = "",
+    contractDeliverables = [],
+    compiledChecks = [],
+    workerSummary = "",
+    excludeInputPaths = [],
+  },
 ) {
-  const candidates = collectCandidatePaths({ touchedFiles, contractText, contractDeliverables, workerSummary });
+  const candidates = collectCandidatePaths({
+    touchedFiles,
+    contractText,
+    contractDeliverables,
+    workerSummary,
+    excludeInputPaths,
+  });
   if (candidates.length === 0) {
     return {
       ran: false,

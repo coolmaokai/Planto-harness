@@ -1279,3 +1279,115 @@ test("E2E 13: Stage 0.5 Zero-Token Workspace Inventory injects manifest & visual
     await mockLlm.close();
   }
 });
+
+test("Unit: collectCandidatePaths excludes untouched pre-existing read-only input files & /tmp scripts", () => {
+  const paths = collectCandidatePaths({
+    touchedFiles: ["/tmp/solve.py", "/app/output/final.docx"],
+    contractDeliverables: ["/app/output/final.docx"],
+    contractText: "Read /app/inputs/raw_data.csv and /app/inputs/budget.xlsx, write /app/output/final.docx.",
+    workerSummary: "Inspected /app/inputs/raw_data.csv and /tmp/solve.py; delivered /app/output/final.docx.",
+    excludeInputPaths: ["/app/inputs/raw_data.csv", "/app/inputs/budget.xlsx"],
+  });
+  assert.deepEqual(paths, ["/app/output/final.docx"], "Must audit only real deliverables, never read-only inputs or /tmp scripts");
+});
+
+test("E2E 14: Transient empty reply preserves working memory (no Tier-3 amnesia) & leaked JSON tool_calls nudges cleanly", async () => {
+  let workerTurn = 0;
+  let sawPreservedHistoryAfterEmpty = false;
+  let sawLeakedJsonNudge = false;
+
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, { content: "1. Deliverables: /app/out.txt" });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      return sendSse(res, { content: "VERDICT: PASS" });
+    }
+    workerTurn += 1;
+    if (workerTurn === 1) {
+      return sendSse(res, { toolCalls: [{ name: "read_file", args: { path: "/app/spec.txt" } }] });
+    }
+    if (workerTurn === 2) {
+      // Simulate transient empty reply from provider
+      return sendSse(res, { content: "" });
+    }
+    if (workerTurn === 3) {
+      // Verify working memory was NOT wiped by Tier-3 fold!
+      const allText = body.messages.map(msgText).join("\n");
+      sawPreservedHistoryAfterEmpty = allText.includes("KEY_FACT_9981") && !allText.includes("DSH Tier-3 Context Compaction Anchor");
+      // Now simulate a leaked {"tool_calls": [...]} reply!
+      return sendSse(res, { content: '{"tool_calls": [{"name": "write_file", "arguments": {"path": "/app/out.txt", "content": "done"}}]}' });
+    }
+    if (workerTurn === 4) {
+      sawLeakedJsonNudge = msgText(body.messages.at(-1)).includes("malformed/unexecuted tool call");
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/out.txt", content: "KEY_FACT_9981 verified" } }] });
+    }
+    return sendSse(res, { content: "Status: done\nDelivered /app/out.txt cleanly." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "claude-opus-5-5", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 1 },
+  });
+
+  try {
+    const { outcome, vfs } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Read /app/spec.txt and write /app/out.txt", limits: { agent_timeout_sec: 21600 } },
+      files: { "/app/spec.txt": "KEY_FACT_9981" },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(sawPreservedHistoryAfterEmpty, true, "Single transient empty reply must NOT wipe working memory via Tier-3 fold");
+    assert.equal(sawLeakedJsonNudge, true, "Leaked JSON {\"tool_calls\":...} must trigger nudge instead of exiting early");
+    assert.equal(vfs.get("/app/out.txt")?.toString("utf8"), "KEY_FACT_9981 verified");
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("E2E 15: Smart Multi-Specialist DAG Guard collapses artificial /tmp/ intermediate splits into 1 cohesive specialist", async () => {
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, {
+        content: `1. Deliverables: /app/output/submission.zip\n\`\`\`json\n${JSON.stringify({
+          deliverables: ["/app/output/submission.zip"],
+          specialists: [
+            { id: "solver", name: "Solver", title: "FEM", deliverable: "/tmp/locked/calc.xlsx", task: "Solve", after: [] },
+            { id: "packager", name: "Packager", title: "Docs", deliverable: "/app/output/submission.zip", task: "Zip", after: ["solver"] },
+          ],
+        })}\n\`\`\``,
+      });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      return sendSse(res, { content: "VERDICT: PASS" });
+    }
+    if (body.messages.length === 2) {
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/output/submission.zip", content: "PK_VALID_CONTENT_1234567890" } }] });
+    }
+    return sendSse(res, { content: "Status: done\nDelivered /app/output/submission.zip in 1 cohesive pass." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "claude-opus-5-5", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 1, multiSpecialist: true },
+  });
+
+  try {
+    const { outcome, logs } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Build /app/output/submission.zip", limits: { agent_timeout_sec: 21600 } },
+    });
+    assert.equal(outcome.type, "done");
+    assert.ok(logs.some((l) => l.includes("specialists=1")), "Artificial /tmp/ split must collapse to 1 cohesive specialist");
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});

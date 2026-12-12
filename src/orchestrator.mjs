@@ -344,7 +344,6 @@ async function runAgentStage({
   let lastPromptTokens = 0;
   let endedOnEmptyNudge = false;
   let checkpointNudges = 0;
-  let sawBashWorkspaceWrite = false;
   let lastCompactTurn = -10;
 
   const spillFn = dsh ? (idx, content) => dsh.spillToolOutput(idx, content) : null;
@@ -452,13 +451,16 @@ async function runAgentStage({
 
     if (wrapUp || !message.tool_calls || message.tool_calls.length === 0) {
       const cutOff = finish === "length";
-      const leakedToolCall = !wrapUp && /^\s*(?:```[a-z]*\s*)?(?:DSH_TOOL_CALLS\b|<tool_call>)/i.test(text);
+      const leakedToolCall = !wrapUp && (
+        /^\s*(?:```[a-z]*\s*)?(?:DSH_TOOL_CALLS\b|<tool_call>|\{\s*"tool_calls"\s*:)/i.test(text)
+        || (text.length > 400 && /"tool_calls"\s*:\s*\[\s*\{\s*"name"\s*:/.test(text.slice(0, 600)))
+      );
       if (leakedToolCall && nudges < MAX_NUDGES) {
         nudges += 1;
         messages.push({ role: "assistant", content: text.slice(0, 1000) });
         messages.push({
           role: "user",
-          content: "Your last message contained a malformed/unexecuted tool call instead of calling a tool cleanly. Re-issue a valid tool call (for multi-line Python scripts, use write_file to save /tmp/script.py and then call bash with `python3 /tmp/script.py`).",
+          content: "Your last message contained a malformed/unexecuted tool call instead of invoking a tool cleanly. Re-issue a valid tool call (for multi-line Python scripts, ALWAYS use `write_file` to save `/tmp/script.py` and then call `bash` with `python3 /tmp/script.py` — never embed huge scripts inside bash heredocs!).",
         });
         continue;
       }
@@ -470,10 +472,18 @@ async function runAgentStage({
       }
       nudges += 1;
       head = text;
-      if (!text.trim()) {
-        const c = await compactMessagesProgressiveAsync(messages, { forceHard: true, keepRecent: 6, spillFn });
+      // On transient empty replies: NEVER wipe working memory with forceHard Tier-3 fold!
+      // Only run gentle Tier 1+2 compaction if repeated or actually above token threshold.
+      if (!text.trim() && (nudges >= 2 || estTokens >= COMPACT_AT_TOKENS)) {
+        const c = await compactMessagesProgressiveAsync(messages, {
+          forceHard: false,
+          allowTier3: false,
+          keepRecent: 8,
+          charBudget: Math.floor(COMPACT_AT_TOKENS * 2.0),
+          spillFn,
+        });
         if (c.compacted) {
-          session.log(`[${phase}] empty-reply recovery compaction tiers=[${c.tiersApplied.join(",")}] trimmed=${c.trimmedCount}`);
+          session.log(`[${phase}] gentle empty-reply compaction tiers=[${c.tiersApplied.join(",")}] trimmed=${c.trimmedCount}`);
           lastPromptTokens = Math.min(lastPromptTokens, estimateMessageTokens(messages));
         }
       }
@@ -482,7 +492,7 @@ async function runAgentStage({
         role: "user",
         content: cutOff
           ? "Your reply was cut off at the token limit; continue directly from where you stopped."
-          : "Your previous turn returned empty output. Continue executing the task now—remember to write your final deliverables to disk before summarizing.",
+          : "Your previous turn returned empty output (transient drop). Continue directly from where you stopped—do NOT restart or re-read earlier files, and write your final workspace deliverables to disk.",
       });
       continue;
     }
@@ -508,14 +518,6 @@ async function runAgentStage({
       });
       messages.push({ role: "tool", tool_call_id: call.id, content: result.text });
       if (result.image) attachedImages.push(result.image);
-      if (
-        call.function.name === "bash"
-        && !result.failed
-        && /(?:output\/|submission\.zip|wrote|written|saved|generated|built)\b/i.test(`${call.function.arguments || ""}\n${result.text || ""}`)
-        && /\.(?:zip|xlsx|docx|pdf|ifc|dxf|csv|json|md|py)\b/i.test(`${call.function.arguments || ""}\n${result.text || ""}`)
-      ) {
-        sawBashWorkspaceWrite = true;
-      }
     }
 
     const totalLeft = session.secondsLeft();
@@ -523,22 +525,36 @@ async function runAgentStage({
       messages.at(-1).content += `\n[Task time remaining: ${Math.max(0, Math.floor(totalLeft / 60))} min]`;
     }
 
-    // DSH Deliverable Checkpoint Gate (mirrors DSH Office builtin-runtime.cjs; capped to max 2 gentle reminders, never spams after bash/write_file output!)
+    // DSH True-Disk Deliverable Checkpoint Gate:
+    // Checks actual disk existence of required deliverables (never fooled by /tmp/*.py scripts!) at Turn 16 & Turn 28 (or Rework Turn 8).
     const isWritePhase = !readOnly && (phase.includes("worker") || phase.includes("rework"));
-    const hasWorkspaceOutput = sawBashWorkspaceWrite || [...session.touchedFiles].some((p) => !String(p).startsWith("/tmp/"));
-    const checkpointTurn = phase.includes("rework") ? 8 : 12;
+    const checkpointTurn = phase.includes("rework") ? 8 : 16;
     if (
       isWritePhase
-      && !hasWorkspaceOutput
       && checkpointNudges < 2
       && turns >= checkpointTurn
-      && (turns === checkpointTurn || turns === checkpointTurn + 10)
+      && (turns === checkpointTurn || turns === checkpointTurn + 12)
       && messages.at(-1)?.role === "tool"
     ) {
-      checkpointNudges += 1;
-      const targetHint = targetDeliverables.length ? ` (${targetDeliverables.join(", ")})` : "";
-      messages.at(-1).content += `\n\n[DSH DELIVERABLE CHECKPOINT ${checkpointNudges}/2 - Turn ${turns}] No final deliverable has been detected outside /tmp yet. Aim to build & write a complete, verified feasible (G=1) v1 deliverable${targetHint} to the exact required output path soon, then iterate to optimize O'.`;
-      session.log(`[${phase}] injected DSH Deliverable Checkpoint ${checkpointNudges}/2 at turn ${turns}`);
+      let deliverableExistsOnDisk = [...session.touchedFiles].some((p) => !String(p).startsWith("/tmp/"));
+      const workspaceTargets = (targetDeliverables || []).filter((p) => p && !String(p).startsWith("/tmp/"));
+      if (!deliverableExistsOnDisk && workspaceTargets.length > 0) {
+        try {
+          const checkCmd = workspaceTargets.map((p) => `test -s ${JSON.stringify(p)}`).join(" || ");
+          const probe = await session.exec(`(${checkCmd}) && echo DSH_DELIV_OK || echo DSH_DELIV_MISSING`, 10);
+          if (String(probe.output || "").includes("DSH_DELIV_OK")) {
+            deliverableExistsOnDisk = true;
+          }
+        } catch {
+          // ignore probe error
+        }
+      }
+      if (!deliverableExistsOnDisk) {
+        checkpointNudges += 1;
+        const targetHint = workspaceTargets.length ? ` (${workspaceTargets.join(", ")})` : "";
+        messages.at(-1).content += `\n\n[DSH DELIVERABLE CHECKPOINT ${checkpointNudges}/2 - Turn ${turns}] NONE of your final workspace deliverables exist on disk yet${targetHint}! STOP extra source reading right now and immediately write a complete, compliant G=1 v1 deliverable to disk within the next 3 turns (using write_file for Python builder scripts in /tmp/*.py, then running them via bash). Optimize O' only AFTER v1 is safely saved on disk.`;
+        session.log(`[${phase}] injected DSH True-Disk Deliverable Checkpoint ${checkpointNudges}/2 at turn ${turns}`);
+      }
     }
 
     if (attachedImages.length > 0) {
@@ -617,6 +633,8 @@ async function executeSpecialistNode({
     { role: "user", content: buildInitialUserContent() },
   ];
 
+  const excludeInputPaths = (workspaceInv?.files || []).map((f) => f.abs).filter(Boolean);
+
   session.log(`[DSH] Executing specialist ${spec.id} (${spec.name}) -> ${spec.deliverable || "(contract deliverables)"}`);
   let workerRes = await runAgentStage({
     session,
@@ -628,6 +646,7 @@ async function executeSpecialistNode({
     readOnly: false,
     stageDeadlineMs: computeStageDeadline(session, "worker", { remainingNodes }),
     updateSessionSummary: isTerminalNode,
+    maxTurns: 75,
     agentId: spec.id,
     agentName: spec.name,
     agentRole: "employee",
@@ -655,6 +674,7 @@ async function executeSpecialistNode({
       contractDeliverables: nodeDeliverables,
       compiledChecks: nodeCompiledChecks,
       workerSummary,
+      excludeInputPaths,
     });
     session.log(
       `[DSH] Machine Preflight (${spec.id}) round ${round}: ran=${machineAudit.ran} candidates=${machineAudit.candidateCount} existing=${machineAudit.existingFiles.length} hard_failures=${machineAudit.hardFailures.length}`,
@@ -686,6 +706,7 @@ async function executeSpecialistNode({
         contractDeliverables: nodeDeliverables,
         compiledChecks: nodeCompiledChecks,
         workerSummary,
+        excludeInputPaths,
       });
     } else if (machineAudit.existingFiles.length > 0) {
       const snap = await dsh.captureDeliverableSnapshot(
@@ -749,7 +770,7 @@ async function executeSpecialistNode({
         readOnly: true,
         stageDeadlineMs: computeStageDeadline(session, "verify"),
         updateSessionSummary: false,
-        maxTurns: 30,
+        maxTurns: 25,
         agentId: spec.id,
         agentName: spec.name,
         agentRole: "pmd",
@@ -910,6 +931,7 @@ async function executeSpecialistNode({
       readOnly: false,
       stageDeadlineMs: computeStageDeadline(session, "rework"),
       updateSessionSummary: isTerminalNode,
+      maxTurns: 40,
       agentId: spec.id,
       agentName: spec.name,
       agentRole: "employee",
@@ -930,6 +952,7 @@ async function executeSpecialistNode({
       contractDeliverables: nodeDeliverables,
       compiledChecks: nodeCompiledChecks,
       workerSummary,
+      excludeInputPaths,
     });
     if (postAudit.ran && postAudit.hardFailures.length > finalBest.hardFailureCount) {
       const rb = await dsh.restoreBestSnapshot(
@@ -1042,20 +1065,28 @@ export async function solveTask(session, llm, opts = {}) {
   });
   const contract = freezeEngineeringContract(archRes.text);
 
-  // Build Specialist DAG (1 cohesive engineer by default, or 2-3 sequential/parallel specialists if Architect emitted a valid DAG)
-  const specialists = multiSpecialistEnabled && contract.specialists.length >= 2
+  // Smart Multi-Specialist DAG Guard:
+  // Only split into 2-3 specialists when >= 2 specialists own DISTINCT real workspace deliverables outside /tmp/
+  // (prevents artificial /tmp/ intermediate splits on single-archive tasks like output/submission.zip!).
+  const distinctWorkspaceTargets = new Set(
+    (contract.specialists || [])
+      .map((s) => (s.deliverable ? normalizeContainerPath(s.deliverable, session.workdir) : ""))
+      .filter((p) => p && !p.startsWith("/tmp/")),
+  );
+  const useMultiSpecialist = multiSpecialistEnabled && contract.specialists.length >= 2 && distinctWorkspaceTargets.size >= 2;
+  const specialists = useMultiSpecialist
     ? contract.specialists
     : [
         {
           id: "spec_1",
           name: "Principal Engineer",
           title: "Lead Physical Engineer",
-          task: contract.specialists[0]?.task || "",
-          deliverable: contract.specialists[0]?.deliverable || contract.deliverables[0] || "",
-          deliverables: contract.specialists[0]?.deliverables?.length
-            ? contract.specialists[0].deliverables
-            : contract.deliverables,
-          checks: contract.specialists[0]?.checks || [],
+          task: contract.specialists.length === 1 ? (contract.specialists[0]?.task || "") : "",
+          deliverable: contract.deliverables[0] || contract.specialists.find((s) => s.deliverable && !s.deliverable.startsWith("/tmp/"))?.deliverable || "",
+          deliverables: contract.deliverables.length
+            ? contract.deliverables
+            : contract.specialists.flatMap((s) => s.deliverables || []).filter((p) => p && !p.startsWith("/tmp/")),
+          checks: contract.specialists.flatMap((s) => s.checks || []),
           deps: [],
         },
       ];

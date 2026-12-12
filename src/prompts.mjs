@@ -59,7 +59,7 @@ Output the Frozen Acceptance Contract with these 6 exact sections:
   ]
 }
 \`\`\`
-(Supported \`checks\` types: \`required_headings\`, \`required_columns\`, \`required_keys\`, \`min_rows\`, \`required_zip_entries\`. Omit checks that do not apply; keep \`specialists\` to 1 entry unless 2-3 sequential stages clearly reduce error.)
+(Supported \`checks\` types: \`required_headings\`, \`required_columns\`, \`required_keys\`, \`min_rows\`, \`required_zip_entries\`. Omit checks that do not apply; keep \`specialists\` to 1 entry unless the task truly requires 2-3 separate workspace deliverables outside \`/tmp/\` — NEVER split a single archive deliverable like \`submission.zip\` into artificial \`/tmp/\` intermediate specialists!)
 
 Be fast, thorough, and factual. Do not solve the full task yet—freeze the contract cleanly and reply without calling a tool.`;
 }
