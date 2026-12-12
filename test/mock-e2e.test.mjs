@@ -16,6 +16,7 @@ import {
   classifyTaskComplexity,
   compactMessagesProgressive,
   compactMessagesProgressiveAsync,
+  computeStageDeadline,
   freezeEngineeringContract,
   nextHigherEffort,
   parseBlindVerdict,
@@ -30,6 +31,7 @@ import {
 } from "../src/dsh-state.mjs";
 import {
   buildMachineAuditPython,
+  buildWorkspaceInventoryPython,
   collectCandidatePaths,
   compileContractMachineChecks,
 } from "../src/engineering-checks.mjs";
@@ -1163,6 +1165,115 @@ test("E2E 12: Architect hitting maxTurns always gets a forced tool-free final sy
     assert.equal(archTurns, 10, "Architect should run 9 tool turns + 1 forced tool-free wrap-up turn");
     assert.equal(sawToolFreeArchitectTurn, true, "Final turn at maxTurns must strip tools so Architect emits contract");
     assert.equal(workerSawContract, true, "Worker must receive non-empty frozen contract");
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("Unit: Hysteresis compaction trims bulky bash/edit_file args & caps per-round rework stage deadline", async () => {
+  const msgs = [
+    { role: "system", content: "sys" },
+    { role: "user", content: "task" },
+    {
+      role: "assistant",
+      content: "running script",
+      tool_calls: [
+        { id: "b1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "echo start\n" + "x=1\n".repeat(1200) + "echo end" }) } },
+        { id: "e1", type: "function", function: { name: "edit_file", arguments: JSON.stringify({ path: "/tmp/a.py", old_text: "a", new_text: "y=2\n".repeat(800) }) } },
+      ],
+    },
+    { role: "tool", tool_call_id: "b1", content: "ok1" },
+    { role: "tool", tool_call_id: "e1", content: "ok2" },
+    ...Array.from({ length: 6 }, (_, i) => ([
+      { role: "assistant", content: "work", tool_calls: [{ id: `k${i}`, type: "function", function: { name: "bash", arguments: `{"command":"echo ${i}"}` } }] },
+      { role: "tool", tool_call_id: `k${i}`, content: "D".repeat(4500) },
+    ])).flat(),
+  ];
+  const res = await compactMessagesProgressiveAsync(msgs, { keepRecent: 6, charBudget: 30_000, hysteresisRatio: 0.65 });
+  assert.equal(res.compacted, true);
+  assert.ok(res.afterChars <= res.beforeChars * 0.7, `expected hysteresis drop, got ${res.beforeChars}->${res.afterChars}`);
+  assert.match(msgs[2].tool_calls[0].function.arguments, /historical bash command compacted/);
+  assert.match(msgs[2].tool_calls[1].function.arguments, /chars edited in \/tmp\/a\.py/);
+
+  // Rework stage deadline cap (<= 40 min even on a 6-hour task)
+  const fakeSession = { budgetSec: 21600, secondsLeft: () => 18000, deadlineMs: Date.now() + 18000 * 1000 };
+  const reworkEnd = computeStageDeadline(fakeSession, "rework");
+  const reworkSec = (reworkEnd - Date.now()) / 1000;
+  assert.ok(reworkSec <= 2410 && reworkSec >= 2300, `expected capped ~2400s rework deadline, got ${reworkSec}s`);
+
+  // Verify workspace inventory & recursive ZIP deep audit python scripts compile cleanly
+  assert.match(buildWorkspaceInventoryPython("/app"), /__DSH_INV_EOF__/);
+  assert.match(buildMachineAuditPython(["/app/out.zip"], "/app"), /inner_audited/);
+  assert.match(buildMachineAuditPython(["/app/plan.dxf"], "/app"), /check_dxf/);
+});
+
+test("E2E 13: Stage 0.5 Zero-Token Workspace Inventory injects manifest & visual cues into Architect and Clean-Room PMD", async () => {
+  let archSawManifest = false;
+  let archSawVisualCue = false;
+  let workerSawMarginPolicy = false;
+  let pmdSawManifest = false;
+  let pmdSawCleanRoomRule = false;
+
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    const user1 = msgText(body.messages[1]);
+    if (sys.includes("Lead Engineering Architect")) {
+      if (user1.includes("Zero-Token Workspace File Manifest") && user1.includes("/app/specs/S-201.pdf")) archSawManifest = true;
+      if (sys.includes("Visual Assets Detected")) archSawVisualCue = true;
+      return sendSse(res, { content: "1. Deliverables: /app/report.md\n3. Hard Constraints: D/C <= 1.0" });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      if (user1.includes("Zero-Token Workspace Source Manifest") && user1.includes("/app/specs/S-201.pdf")) pmdSawManifest = true;
+      if (sys.includes("CLEAN-ROOM RULE") && sys.includes("Gate 3")) pmdSawCleanRoomRule = true;
+      return sendSse(res, { content: "Checks Executed:\n- Clean-room check passed.\nVERDICT: PASS" });
+    }
+    if (sys.includes("Asymmetric Safety Margin") && sys.includes("view_image")) workerSawMarginPolicy = true;
+    if (body.messages.length === 2) {
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/report.md", content: "# Report\nVerified D/C = 0.88 <= 0.90." } }] });
+    }
+    return sendSse(res, { content: "Status: done\nDelivered /app/report.md." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "claude-opus-5-5", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 1 },
+  });
+
+  try {
+    const { outcome, logs } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Audit /app/specs/S-201.pdf and write /app/report.md.", limits: { agent_timeout_sec: 21600 } },
+      onExec: (cmd) => {
+        if (cmd.includes("__DSH_INV_EOF__")) {
+          return {
+            exit_code: 0,
+            output: JSON.stringify({
+              workdir: "/app",
+              total_files: 2,
+              truncated: false,
+              ext_counts: { ".pdf": 1, ".dxf": 1 },
+              files: [
+                { rel: "specs/S-201.pdf", abs: "/app/specs/S-201.pdf", bytes: 42000, ext: ".pdf" },
+                { rel: "specs/plan.dxf", abs: "/app/specs/plan.dxf", bytes: 18000, ext: ".dxf" },
+              ],
+            }),
+            truncated: false,
+            timed_out: false,
+          };
+        }
+        return { exit_code: 1, output: "skip", truncated: false, timed_out: false };
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(archSawManifest, true, "Architect must receive Stage 0.5 Workspace File Manifest");
+    assert.equal(archSawVisualCue, true, "Architect must receive visual asset cue when PDF/DXF present");
+    assert.equal(workerSawMarginPolicy, true, "Worker must receive Asymmetric Safety Margin & view_image guidance");
+    assert.equal(pmdSawManifest, true, "PMD Verifier must receive Workspace Source Manifest for Gate 1 Corpus Audit");
+    assert.equal(pmdSawCleanRoomRule, true, "PMD Verifier must enforce Clean-Room Rule & Gate 3 Safety Margin Stress Test");
+    assert.ok(logs.some((l) => l.includes("Stage 0.5: Zero-Token Workspace Inventory discovered 2 file(s)")));
   } finally {
     srv.wss.close();
     await mockLlm.close();

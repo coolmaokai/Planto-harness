@@ -42,6 +42,7 @@ import {
   compileContractMachineChecks,
   runMachineDeliverableAudit,
   runProgrammaticFastReview,
+  runWorkspaceInventoryScan,
 } from "./engineering-checks.mjs";
 
 const RESULT_CHARS = Number(process.env.TOOL_RESULT_CHARS || 24_000);
@@ -344,6 +345,7 @@ async function runAgentStage({
   let endedOnEmptyNudge = false;
   let checkpointNudges = 0;
   let sawBashWorkspaceWrite = false;
+  let lastCompactTurn = -10;
 
   const spillFn = dsh ? (idx, content) => dsh.spillToolOutput(idx, content) : null;
 
@@ -351,15 +353,19 @@ async function runAgentStage({
     turns += 1;
     if (session.abort.signal.aborted) throw new Cancelled();
 
-    // Proactive 4-tier context compaction with external disk spill driven by BOTH local estimate AND provider prompt_tokens
+    // Proactive 4-tier context compaction with hysteresis & 2-turn cooldown to preserve KV prompt cache hits and eliminate thrashing
     const estTokens = Math.max(estimateMessageTokens(messages), lastPromptTokens);
-    if (estTokens >= COMPACT_AT_TOKENS) {
+    const shouldCompact = estTokens >= COMPACT_AT_TOKENS
+      && (turns - lastCompactTurn >= 3 || estTokens >= Math.floor(COMPACT_AT_TOKENS * 1.35));
+    if (shouldCompact) {
       const c = await compactMessagesProgressiveAsync(messages, {
         keepRecent: 8,
-        charBudget: Math.floor(COMPACT_AT_TOKENS * 2.8),
+        charBudget: Math.floor(COMPACT_AT_TOKENS * 2.4),
+        hysteresisRatio: 0.65,
         spillFn,
       });
       if (c.compacted) {
+        lastCompactTurn = turns;
         session.log(
           `[${phase}] proactive 4-tier compaction tiers=[${c.tiersApplied.join(",")}] trimmed=${c.trimmedCount} spilled=${c.spilledFiles.length} (${c.beforeChars}->${c.afterChars} chars, est=${estTokens})`,
         );
@@ -554,6 +560,7 @@ async function executeSpecialistNode({
   mcp,
   dsh,
   contract,
+  workspaceInv,
   spec,
   specialists,
   completedMap,
@@ -606,7 +613,7 @@ async function executeSpecialistNode({
   let undecidableStreak = 0;
 
   let workerMessages = [
-    { role: "system", content: buildWorkerSystemPrompt(session.workdir, mcpSection, totalMinutes, specialists.length > 1 ? spec : null) },
+    { role: "system", content: buildWorkerSystemPrompt(session.workdir, mcpSection, totalMinutes, specialists.length > 1 ? spec : null, Boolean(workspaceInv?.hasVisualAssets)) },
     { role: "user", content: buildInitialUserContent() },
   ];
 
@@ -709,23 +716,24 @@ async function executeSpecialistNode({
       verdict = fastReview.verdict;
       session.log(`[DSH] Programmatic Fast Review (${spec.id}) round ${round} verdict=${verdict.status} (0 LLM review tokens)`);
     } else {
-      // Fresh conversation — zero worker reasoning trace (Veil of Ignorance)
+      // Fresh conversation — zero worker reasoning trace (Clean-Room Veil of Ignorance)
       const verifyMessages = [
-        { role: "system", content: buildPmdVerifierSystemPrompt(session.workdir, mcpSection) },
+        { role: "system", content: buildPmdVerifierSystemPrompt(session.workdir, mcpSection, Boolean(workspaceInv?.hasVisualAssets)) },
         {
           role: "user",
           content: [
             "## Original Engineering Task",
             session.instruction,
+            ...(workspaceInv?.ran ? ["", "## Zero-Token Workspace Source Manifest (for Gate 1 Corpus Coverage Audit)", workspaceInv.reportText] : []),
             "",
             `## Frozen Engineering Acceptance Contract (sha256: ${contract.sha256})`,
             contract.raw,
             ...(spec.task ? ["", `## Audited Specialist Node: ${spec.name} (${spec.title})`, spec.task] : []),
             "",
-            "## Zero-Token Compiled Machine Preflight Audit Report (objective disk checks)",
+            "## Zero-Token Deep Compiled Machine Preflight Audit Report (objective disk + inner-ZIP checks)",
             machineAudit.reportText,
             "",
-            "## Worker's Delivery Summary (untrusted — verify directly from disk / tools)",
+            "## Worker's Delivery Summary (untrusted — verify via Clean-Room independent recomputation from raw inputs)",
             workerSummary || "(no summary provided)",
           ].join("\n"),
         },
@@ -741,7 +749,7 @@ async function executeSpecialistNode({
         readOnly: true,
         stageDeadlineMs: computeStageDeadline(session, "verify"),
         updateSessionSummary: false,
-        maxTurns: 45,
+        maxTurns: 30,
         agentId: spec.id,
         agentName: spec.name,
         agentRole: "pmd",
@@ -856,7 +864,7 @@ async function executeSpecialistNode({
         nodeId: spec.id,
       });
       workerMessages = [
-        { role: "system", content: buildWorkerSystemPrompt(session.workdir, mcpSection, totalMinutes, specialists.length > 1 ? spec : null) },
+        { role: "system", content: buildWorkerSystemPrompt(session.workdir, mcpSection, totalMinutes, specialists.length > 1 ? spec : null, Boolean(workspaceInv?.hasVisualAssets)) },
         {
           role: "user",
           content: [
@@ -995,15 +1003,26 @@ export async function solveTask(session, llm, opts = {}) {
     return directRes.text || session.summary;
   }
 
-  // ---- Full DSH Office v1.9.0 Hard-Governance Pipeline ----
+  // ---- Full DSH Office v1.9.0 Deep Hard-Governance Pipeline ----
   const complexity = classifyTaskComplexity(session.instruction);
+  const workspaceInv = await runWorkspaceInventoryScan(session);
+  if (workspaceInv.ran) {
+    session.log(
+      `[DSH] Stage 0.5: Zero-Token Workspace Inventory discovered ${workspaceInv.totalFiles} file(s) (visual=${workspaceInv.hasVisualAssets}, sheets=${workspaceInv.hasSpreadsheets})`,
+    );
+  }
+
   session.log(
     `[DSH] Stage 1/3: Architect freezing Engineering Acceptance Contract (multiSpecialistHint=${complexity.suggestMultiSpecialist})`,
   );
 
+  const archUserPrompt = workspaceInv.ran
+    ? `${session.instruction}\n\n---\n## Zero-Token Workspace File Manifest (inspect ALL governing specs, drawings, addenda, and models listed below)\n${workspaceInv.reportText}`
+    : session.instruction;
+
   const archMessages = [
-    { role: "system", content: buildArchitectSystemPrompt(session.workdir, mcpSection, complexity) },
-    { role: "user", content: session.instruction },
+    { role: "system", content: buildArchitectSystemPrompt(session.workdir, mcpSection, complexity, workspaceInv.hasVisualAssets) },
+    { role: "user", content: archUserPrompt },
   ];
   const archRes = await runAgentStage({
     session,
@@ -1093,6 +1112,7 @@ export async function solveTask(session, llm, opts = {}) {
             mcp,
             dsh,
             contract,
+            workspaceInv,
             spec,
             specialists,
             completedMap,

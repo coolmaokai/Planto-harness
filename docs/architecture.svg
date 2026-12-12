@@ -19,8 +19,8 @@
   <rect width="1200" height="680" fill="url(#bgGrad)"/>
 
   <!-- Header -->
-  <text x="44" y="46" font-size="24" font-weight="800" fill="#0f172a">Planto (DSH-PMD Harness) — Hard-Governance Architecture for PLE</text>
-  <text x="44" y="70" font-size="13.5" fill="#475569">Engineered directly around s = 0.4·p + 0.6·G·O'  |  Pure Node.js 22  |  Zero-Token Machine Preflight + Blind Verification</text>
+  <text x="44" y="46" font-size="24" font-weight="800" fill="#0f172a">Planto v0.6 (Full DSH Office Headless Engine) — Architecture for PLE</text>
+  <text x="44" y="70" font-size="13.5" fill="#475569">Engineered for s = 0.4·p + 0.6·G·O'  |  Pure Node.js 22  |  WAL/CAS G=1 Rollback · 4-Tier Spill Compaction · 4-Gate Clean-Room PMD</text>
 
   <!-- Left Column: Harbor & Transport -->
   <rect x="44" y="102" width="225" height="528" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
@@ -46,13 +46,13 @@
   <text x="156" y="436" text-anchor="middle" font-size="13" font-weight="700" fill="#854d0e">Streaming LLM Client</text>
   <text x="156" y="456" text-anchor="middle" font-size="11.5" fill="#713f12">undici 30-min Idle Proxy</text>
   <text x="156" y="474" text-anchor="middle" font-size="11.5" fill="#334155">Claude cache_control</text>
-  <text x="156" y="492" text-anchor="middle" font-size="11.5" fill="#334155">Thinking / Thought Sigs</text>
-  <text x="156" y="508" text-anchor="middle" font-size="11" fill="#64748b">2-Tier Context Compaction</text>
+  <text x="156" y="492" text-anchor="middle" font-size="11.5" fill="#334155">Thinking / Effort Ladder</text>
+  <text x="156" y="508" text-anchor="middle" font-size="11" fill="#64748b">4-Tier Spill + Hysteresis</text>
 
   <rect x="62" y="536" width="189" height="76" rx="10" fill="#f0fdf4" stroke="#22c55e"/>
-  <text x="156" y="560" text-anchor="middle" font-size="13" font-weight="700" fill="#166534">Token &amp; File Ledger</text>
-  <text x="156" y="579" text-anchor="middle" font-size="11.5" fill="#334155">Tracks Touched Paths</text>
-  <text x="156" y="597" text-anchor="middle" font-size="11.5" fill="#334155">Per-Phase Cost &amp; Cache%</text>
+  <text x="156" y="560" text-anchor="middle" font-size="13" font-weight="700" fill="#166534">File Broker &amp; Vault</text>
+  <text x="156" y="579" text-anchor="middle" font-size="11.5" fill="#334155">/tmp/.dsh-office/ WAL+CAS</text>
+  <text x="156" y="597" text-anchor="middle" font-size="11.5" fill="#334155">Blackboard · Ledger · Locks</text>
 
   <!-- Main Governance Pipeline Box -->
   <rect x="304" y="102" width="852" height="528" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
@@ -60,50 +60,50 @@
   <rect x="304" y="126" width="852" height="16" fill="#1e293b"/>
   <text x="730" y="128" text-anchor="middle" font-size="13.5" font-weight="700" fill="#ffffff">DSH-PMD Hard-Governance Orchestrator (Pareto-Optimal Quality × Cost)</text>
 
-  <!-- Zero-Token Router -->
+  <!-- Zero-Token Router & Stage 0.5 -->
   <rect x="336" y="164" width="210" height="72" rx="10" fill="#f8fafc" stroke="#64748b" stroke-width="1.5"/>
-  <text x="441" y="191" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">0. Zero-Token Router</text>
-  <text x="441" y="210" text-anchor="middle" font-size="11.5" fill="#475569">&lt;=600s probe -&gt; Direct Fast Path</text>
-  <text x="441" y="226" text-anchor="middle" font-size="11.5" fill="#0f766e">&gt;600s PLE task -&gt; Full PMD Loop</text>
+  <text x="441" y="189" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">0. Router + Corpus Scan</text>
+  <text x="441" y="208" text-anchor="middle" font-size="11.5" fill="#475569">&lt;=600s -&gt; Direct Fast Path</text>
+  <text x="441" y="225" text-anchor="middle" font-size="11.5" fill="#0f766e">0-Tok Workspace File Manifest</text>
 
   <!-- Stage 1: Architect -->
   <rect x="596" y="160" width="246" height="96" rx="10" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.8"/>
   <text x="719" y="185" text-anchor="middle" font-size="13.5" font-weight="700" fill="#312e81">1. Lead Architect (Read-Only)</text>
-  <text x="719" y="205" text-anchor="middle" font-size="11.5" fill="#3730a3">Audits workspace + MCP catalog</text>
-  <text x="719" y="223" text-anchor="middle" font-size="11.5" fill="#1e293b">Freezes SHA-256 Acceptance Contract:</text>
-  <text x="719" y="241" text-anchor="middle" font-size="11.5" font-weight="600" fill="#4338ca">Deliverables · Hard Constraints (G=1) · O'</text>
+  <text x="719" y="205" text-anchor="middle" font-size="11.5" fill="#3730a3">Audits ALL files + MCP + revisions</text>
+  <text x="719" y="223" text-anchor="middle" font-size="11.5" fill="#1e293b">Freezes SHA-256 Contract + Checks:</text>
+  <text x="719" y="241" text-anchor="middle" font-size="11.5" font-weight="600" fill="#4338ca">G=1 Specs · O' · Specialist DAG</text>
 
-  <!-- Stage 2: Specialist Worker -->
+  <!-- Stage 2: Specialist DAG -->
   <rect x="888" y="160" width="244" height="122" rx="10" fill="#ecfeff" stroke="#0891b2" stroke-width="1.8"/>
-  <text x="1010" y="185" text-anchor="middle" font-size="13.5" font-weight="700" fill="#155e75">2. Specialist Engineer</text>
-  <text x="1010" y="206" text-anchor="middle" font-size="11.5" fill="#164e63">Python-first numeric calculation</text>
-  <text x="1010" y="224" text-anchor="middle" font-size="11.5" fill="#1e293b">Phase A: Lock feasible G=1 early</text>
-  <text x="1010" y="242" text-anchor="middle" font-size="11.5" fill="#1e293b">Phase B: Optimize objective O'</text>
-  <text x="1010" y="260" text-anchor="middle" font-size="11.5" fill="#0e7490">Real .docx/.xlsx/.pdf/.ifc/.zip</text>
-  <text x="1010" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">4-Discipline Unit &amp; Code Checklist</text>
+  <text x="1010" y="185" text-anchor="middle" font-size="13.5" font-weight="700" fill="#155e75">2. Specialist DAG (1–3 Nodes)</text>
+  <text x="1010" y="206" text-anchor="middle" font-size="11.5" fill="#164e63">Asymmetric Margin: D/C &lt;= 0.90</text>
+  <text x="1010" y="224" text-anchor="middle" font-size="11.5" fill="#1e293b">Phase A: Lock G=1 + CAS Backup</text>
+  <text x="1010" y="242" text-anchor="middle" font-size="11.5" fill="#1e293b">Phase B: Optimize O' safely</text>
+  <text x="1010" y="260" text-anchor="middle" font-size="11.5" fill="#0e7490">Self-Audit + view_image Check</text>
+  <text x="1010" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">Upstream Read-Only Sovereignty</text>
 
-  <!-- Stage 3A: Zero-Token Machine Preflight -->
+  <!-- Stage 3A: Zero-Token Deep Preflight & CAS Guard -->
   <rect x="336" y="330" width="356" height="114" rx="10" fill="#fff7ed" stroke="#ea580c" stroke-width="2"/>
-  <text x="514" y="356" text-anchor="middle" font-size="13.5" font-weight="800" fill="#9a3412">3A. Zero-Token Machine Preflight Audit</text>
-  <text x="514" y="376" text-anchor="middle" font-size="11.5" fill="#7c2d12">Runs read-only Python inside task container (0 LLM tokens)</text>
-  <text x="514" y="395" text-anchor="middle" font-size="11.5" fill="#1e293b">Checks: 0-byte / symlinks · py_compile · ZIP integrity</text>
-  <text x="514" y="413" text-anchor="middle" font-size="11.5" fill="#1e293b">Excel #REF!/#VALUE!/#NAME? &amp; formula cache · DOCX/PDF/IFC</text>
-  <text x="514" y="432" text-anchor="middle" font-size="11.5" font-weight="700" fill="#c2410c">Hard-Gate Override: ANY machine failure forces REWORK</text>
+  <text x="514" y="356" text-anchor="middle" font-size="13.5" font-weight="800" fill="#9a3412">3A. 0-Tok Deep Audit + CAS Rollback</text>
+  <text x="514" y="376" text-anchor="middle" font-size="11.5" fill="#7c2d12">Compiled Contract Checks + Recursive Inner-ZIP Scan</text>
+  <text x="514" y="395" text-anchor="middle" font-size="11.5" fill="#1e293b">Excel #REF!/cache · DXF/IFC/PDF/DOCX/PY/CSV/JSON</text>
+  <text x="514" y="413" text-anchor="middle" font-size="11.5" fill="#1e293b">Auto-Restores Verified CAS Snapshot on G=1 Regression</text>
+  <text x="514" y="432" text-anchor="middle" font-size="11.5" font-weight="700" fill="#c2410c">Programmatic Fast-Reject: 0 Review Tokens on Hard Fail</text>
 
-  <!-- Stage 3B: PMD Independent Blind Verifier -->
+  <!-- Stage 3B: Clean-Room Red-Team PMD -->
   <rect x="742" y="330" width="390" height="114" rx="10" fill="#fef2f2" stroke="#dc2626" stroke-width="2"/>
-  <text x="937" y="356" text-anchor="middle" font-size="13.5" font-weight="800" fill="#991b1b">3B. PMD Independent Blind Verifier (Read-Only)</text>
-  <text x="937" y="376" text-anchor="middle" font-size="11.5" fill="#7f1d1d">Veil of Ignorance: Fresh conversation, ZERO worker trace</text>
-  <text x="937" y="395" text-anchor="middle" font-size="11.5" fill="#1e293b">Inputs: Raw Task + Frozen Contract + Machine Audit + Summary</text>
-  <text x="937" y="413" text-anchor="middle" font-size="11.5" fill="#1e293b">Independently recomputes governing physics &amp; hard checks</text>
-  <text x="937" y="432" text-anchor="middle" font-size="11.5" font-weight="700" fill="#b91c1c">Strict Output: VERDICT: PASS  or  VERDICT: REWORK</text>
+  <text x="937" y="356" text-anchor="middle" font-size="13.5" font-weight="800" fill="#991b1b">3B. Clean-Room Red-Team PMD (Read-Only)</text>
+  <text x="937" y="376" text-anchor="middle" font-size="11.5" fill="#7f1d1d">4 Gates: Corpus · Clean-Room Physics · Margin · Visual</text>
+  <text x="937" y="395" text-anchor="middle" font-size="11.5" fill="#1e293b">NEVER imports worker /tmp scripts; recomputes from raw</text>
+  <text x="937" y="413" text-anchor="middle" font-size="11.5" fill="#1e293b">Stress-tests D/C &gt; 0.94 cliff &amp; inspects renders via view_image</text>
+  <text x="937" y="432" text-anchor="middle" font-size="11.5" font-weight="700" fill="#b91c1c">Tri-State Closure: PASS · REWORK · UNDECIDABLE</text>
 
   <!-- Stage 4: Decision & Delivery -->
   <rect x="336" y="502" width="360" height="96" rx="10" fill="#fef2f2" stroke="#f87171" stroke-dasharray="6 4" stroke-width="1.5"/>
-  <text x="516" y="528" text-anchor="middle" font-size="13" font-weight="700" fill="#991b1b">Targeted Rework Loop (up to 2 Rounds)</text>
-  <text x="516" y="548" text-anchor="middle" font-size="11.5" fill="#334155">Tagged gaps: [HARD CONSTRAINT] [FORMAT/MISSING]</text>
-  <text x="516" y="566" text-anchor="middle" font-size="11.5" fill="#334155">[CALCULATION] [OPTIMIZATION] sent back to Worker</text>
-  <text x="516" y="584" text-anchor="middle" font-size="11" fill="#64748b">Guarded by dynamic time budget &amp; wrap-up margin</text>
+  <text x="516" y="528" text-anchor="middle" font-size="13" font-weight="700" fill="#991b1b">Fresh-Handoff Rework + Effort Escalation</text>
+  <text x="516" y="548" text-anchor="middle" font-size="11.5" fill="#334155">Logs Employee vs Audit Disagreements (never smoothed)</text>
+  <text x="516" y="566" text-anchor="middle" font-size="11.5" fill="#334155">Auto-steps reasoning_effort (medium -&gt; high -&gt; max)</text>
+  <text x="516" y="584" text-anchor="middle" font-size="11" fill="#64748b">Capped 40m/round budget + Three-Segment Handoff</text>
 
   <rect x="742" y="502" width="390" height="96" rx="10" fill="#f0fdf4" stroke="#16a34a" stroke-width="2"/>
   <text x="937" y="528" text-anchor="middle" font-size="13.5" font-weight="800" fill="#166534">4. Verified Delivery &amp; Structured Final Report</text>

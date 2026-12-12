@@ -72,7 +72,7 @@ export function buildMachineAuditPython(candidatePaths = [], workdir = "/app", c
   const checksJson = JSON.stringify(compiledChecks || []);
 
   return `python3 - <<'__DSH_AUDIT_EOF__'
-import csv, hashlib, io, json, os, py_compile, re, sys, zipfile
+import csv, hashlib, io, json, os, py_compile, re, sys, tempfile, zipfile
 from pathlib import Path
 
 candidates = ${pathsJson}
@@ -200,20 +200,89 @@ def check_pdf(path):
         issues.append(f"Failed to read PDF: {exc}")
     return info, issues
 
+def check_dxf(path):
+    issues = []
+    info = {}
+    try:
+        raw = Path(path).read_bytes()
+        text = raw.decode("utf-8", errors="ignore")
+        if "SECTION" not in text[:8192] or "EOF" not in text[-4096:]:
+            issues.append("DXF missing SECTION/EOF markers")
+        try:
+            import ezdxf
+            doc = ezdxf.readfile(path)
+            info["dxf_version"] = doc.dxfversion
+            info["layers"] = [l.dxf.name for l in doc.layers][:30]
+            info["entities"] = len(doc.modelspace())
+            if info["entities"] == 0:
+                issues.append("DXF modelspace has 0 entities")
+        except ImportError:
+            info["note"] = "ezdxf not installed; ASCII structure checked"
+    except Exception as exc:
+        issues.append(f"Failed to inspect DXF: {exc}")
+    return info, issues
+
 def check_zip(path):
     issues = []
     info = {}
     names = []
+    inner_summary = []
     try:
         with zipfile.ZipFile(path) as zf:
             bad = zf.testzip()
             if bad is not None:
                 issues.append(f"Corrupt zip entry: {bad}")
-            names = zf.namelist()
+            names = [n for n in zf.namelist() if not n.endswith("/")]
             info["entry_count"] = len(names)
             info["entries_preview"] = names[:30]
             if len(names) == 0:
                 issues.append("ZIP archive is empty")
+            else:
+                # Deep recursive audit of inner files inside the ZIP archive (zero LLM tokens)
+                total_extracted = 0
+                with tempfile.TemporaryDirectory(prefix="dsh_zip_audit_") as tmpdir:
+                    for member in names[:25]:
+                        zi = zf.getinfo(member)
+                        if zi.file_size > 20 * 1024 * 1024 or total_extracted + zi.file_size > 64 * 1024 * 1024:
+                            continue
+                        safe_name = os.path.normpath(member).lstrip("/\\\\")
+                        if safe_name.startswith("..") or "/../" in safe_name or "\\\\..\\\\" in safe_name:
+                            issues.append(f"Unsafe path traversal entry inside ZIP: {member}")
+                            continue
+                        dst = os.path.join(tmpdir, safe_name)
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        with zf.open(zi, "r") as src_f, open(dst, "wb") as dst_f:
+                            data = src_f.read()
+                            dst_f.write(data)
+                        total_extracted += len(data)
+                        ext = Path(safe_name).suffix.lower()
+                        in_issues = []
+                        in_info = {}
+                        in_text = None
+                        if len(data) == 0:
+                            in_issues.append("0 bytes (empty)")
+                        elif ext == ".xlsx":
+                            in_info, in_issues = check_xlsx(dst)
+                        elif ext == ".docx":
+                            in_info, in_issues = check_docx(dst)
+                        elif ext == ".pdf":
+                            in_info, in_issues = check_pdf(dst)
+                        elif ext == ".ifc":
+                            in_info, in_issues = check_ifc(dst)
+                        elif ext == ".dxf":
+                            in_info, in_issues = check_dxf(dst)
+                        elif ext == ".py":
+                            in_info, in_issues = check_py(dst)
+                        elif ext in (".json", ".yaml", ".yml", ".csv", ".tsv", ".md", ".html", ".htm", ".txt"):
+                            if b"\\x00" not in data[:4096]:
+                                in_info, in_issues, in_text = check_text_formats(dst, ext, data)
+                        _, cc_issues = apply_compiled_checks("/" + safe_name, ext, in_text, [])
+                        in_issues.extend(cc_issues)
+                        for iss in in_issues[:10]:
+                            issues.append(f"ZIP[{member}]: {iss}")
+                        inner_summary.append({"entry": member, "bytes": len(data), "ok": len(in_issues) == 0, **({"info": in_info} if in_info else {})})
+                if inner_summary:
+                    info["inner_audited"] = inner_summary[:20]
     except Exception as exc:
         issues.append(f"Invalid ZIP archive: {exc}")
     return info, issues, names
@@ -384,6 +453,9 @@ def inspect_file(p):
             issues.extend(more)
         elif ext == ".ifc":
             info, more = check_ifc(p)
+            issues.extend(more)
+        elif ext == ".dxf":
+            info, more = check_dxf(p)
             issues.extend(more)
         elif ext == ".py":
             info, more = check_py(p)
@@ -589,14 +661,94 @@ export function runProgrammaticFastReview({
 }
 
 /**
+ * Stage 0.5 Zero-Token Workspace Corpus Inventory Pre-Scan.
+ * Enumerates EVERY file inside `session.workdir` (path, extension, byte size) BEFORE Turn 1 so the Architect
+ * and PMD Verifier never overlook buried addenda, revision sheets, IFC models, or templates.
+ */
+export function buildWorkspaceInventoryPython(workdir = "/app", maxFiles = 160) {
+  return `python3 - <<'__DSH_INV_EOF__'
+import json, os
+from collections import Counter
+
+root = ${JSON.stringify(workdir)}
+max_files = ${Number(maxFiles) || 160}
+skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache"}
+files = []
+ext_counts = Counter()
+truncated = False
+
+if os.path.isdir(root):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+        for fn in sorted(filenames):
+            full = os.path.join(dirpath, fn)
+            if os.path.islink(full):
+                continue
+            rel = os.path.relpath(full, root)
+            ext = os.path.splitext(fn)[1].lower() or "(noext)"
+            ext_counts[ext] += 1
+            if len(files) < max_files:
+                try:
+                    sz = os.path.getsize(full)
+                except OSError:
+                    sz = -1
+                files.append({"rel": rel, "abs": full, "bytes": sz, "ext": ext})
+            else:
+                truncated = True
+
+print(json.dumps({
+    "workdir": root,
+    "total_files": sum(ext_counts.values()),
+    "truncated": truncated,
+    "ext_counts": dict(ext_counts.most_common(25)),
+    "files": files,
+}, ensure_ascii=False))
+__DSH_INV_EOF__`;
+}
+
+export async function runWorkspaceInventoryScan(session) {
+  const empty = { ran: false, totalFiles: 0, hasVisualAssets: false, hasSpreadsheets: false, files: [], reportText: "" };
+  if (!session) return empty;
+  try {
+    const res = await session.exec(buildWorkspaceInventoryPython(session.workdir, 160), 20);
+    if (res.exit_code !== 0) return empty;
+    const parsed = JSON.parse(String(res.output || "").trim());
+    const files = Array.isArray(parsed?.files) ? parsed.files : [];
+    const exts = parsed?.ext_counts || {};
+    const visualExts = [".pdf", ".png", ".jpg", ".jpeg", ".webp", ".dxf", ".ifc", ".svg"];
+    const sheetExts = [".xlsx", ".xls", ".csv", ".tsv"];
+    const hasVisualAssets = visualExts.some((e) => Number(exts[e]) > 0);
+    const hasSpreadsheets = sheetExts.some((e) => Number(exts[e]) > 0);
+
+    const lines = [
+      `Workspace root: \`${parsed.workdir}\` — **${parsed.total_files} file(s)** discovered${parsed.truncated ? " (showing first 160)" : ""}.`,
+      `File types: ${Object.entries(exts).map(([k, v]) => `${k}(${v})`).join(", ") || "(none)"}`,
+      ...files.map((f) => `- \`${f.abs}\` (${f.bytes} B)`),
+    ];
+    return {
+      ran: true,
+      totalFiles: Number(parsed.total_files) || files.length,
+      hasVisualAssets,
+      hasSpreadsheets,
+      extCounts: exts,
+      files,
+      reportText: lines.join("\n").slice(0, 10_000),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+/**
  * Discipline-agnostic Physical Engineering Quality Checklist embedded into Worker & PMD Verifier prompts
  * (covers Structural, Civil, Electrical, and Mechanical universal failure modes without task-specific branching).
  */
 export const PHYSICAL_ENGINEERING_CHECKLIST = `Universal Physical-Engineering Hard-Gate Checklist (apply whichever disciplines match the task):
+- **Asymmetric Safety-Margin Policy (G=1 Cliff Protection)**: Under $s = 0.4\\,p + 0.6\\,G\\,O'$, violating even ONE hard constraint forfeits 60% of the score instantly, whereas leaving an 8–12% margin costs at most 1–2% in $O'$. Target **D/C <= 0.88–0.92** (or >= 8–12% safety buffer) on capacity, deflection, drift, spacing, voltage drop, ampacity, pressure drop, and clearance limits rather than riding 0.96–0.99 where minor formulation differences flip G=0.
 - **Units & Conversions**: Explicitly track units in every Python variable (ft vs in, kips vs lbf, psf vs plf, kPa vs MPa, kV vs V, GPM vs L/s, BTU/h vs kW, °F vs °C). Verify every formula dimensionally before writing deliverables.
-- **Structural**: Check BOTH gravity and lateral load paths, ASD vs LRFD load combinations, diaphragm shear / chord / collector forces, member/deck capacity ratios (D/C <= 1.0), deflection limits, fastener patterns, and drawing revision traceability.
+- **Structural**: Check BOTH gravity and lateral load paths, ASD vs LRFD load combinations, diaphragm shear / chord / collector forces, member/deck capacity ratios, fastener/embed spacing & edge distances, overturning/uplift, deflection/drift limits, and drawing revision traceability.
 - **Civil / Geotechnical**: Verify soil stratigraphy & groundwater elevations against boring logs, bearing capacity and total/differential settlement limits, setbacks/easements/grading/stormwater/spillway hydraulic capacity, shoring stability, and bid/estimate quantity cross-checks.
 - **Electrical**: Check system voltage (line-to-line vs line-to-neutral, √3 factors), load diversity/demand factors, voltage drop limits (feeder + branch), duct-bank/ambient/grouping ampacity derating, short-circuit/protection coordination, interconnection/witness-test/PTO/backfeed gating criteria, and takeoff BOM completeness.
 - **Mechanical / MEP / Fire**: Verify 3D geometric clearances and zero clashes (cable tray, busway, chilled-water piping, ductwork, structural steel, sprinkler heads, offset grids), flow/pressure-drop/heat-rejection sizing, life-cycle cost NPV discount assumptions, and simulation convergence/mesh/validation criteria.
-- **Requirement Traceability & Cross-Consistency**: Exhaustively enumerate EVERY governing code clause, addendum, revision note, and specification criterion across all source files before designing (never drop a governing requirement). Programmatically cross-check that every value reported in summary tables, compliance registers, memos, schedules, and spreadsheets agrees with your underlying solver outputs within engineering tolerance.
-- **Deliverable Craftsmanship**: Prefer regular files (no symlinks), ensure Excel workbooks have zero #REF!/#VALUE!/#NAME?/#DIV/0! errors and evaluated values, verify ZIP internal directory layout exactly matches specification, execute any submitted generator script (e.g., solution.py) end-to-end, and confirm PDF/DOCX/IFC files parse cleanly.`;
+- **Requirement Traceability & Cross-Consistency**: Exhaustively enumerate EVERY governing code clause, addendum, revision note, BIM/IFC property, and specification criterion across ALL workspace files before designing (never drop a governing requirement). Before finishing, run a dedicated self-audit script re-opening every final deliverable on disk to assert exact numerical agreement between solver outputs, spreadsheets, registers, CAD/DXF labels, and memos.
+- **Deliverable Craftsmanship & Visual Audit**: Prefer regular files (no symlinks), ensure Excel workbooks (including those packed inside .zip archives) have zero #REF!/#VALUE!/#NAME?/#DIV/0! errors and evaluated cached values, verify ZIP internal layout exactly matches specification, execute any submitted generator script end-to-end, and when producing PDFs/DXFs/plots render key pages to PNG and inspect them visually with \`view_image\`.`;

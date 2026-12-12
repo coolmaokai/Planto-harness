@@ -413,8 +413,9 @@ function headTailExcerpt(text, headLen, tailLen, tag, cachePath = null) {
  */
 export async function compactMessagesProgressiveAsync(messages, opts = {}) {
   const keepRecent = Math.max(4, Number(opts.keepRecent ?? 8));
-  const charBudget = Math.max(18_000, Number(opts.charBudget ?? 128_000));
+  const rawBudget = Math.max(18_000, Number(opts.charBudget ?? 128_000));
   const forceHard = Boolean(opts.forceHard);
+  const hysteresisRatio = Number(opts.hysteresisRatio ?? 0.68);
   const spillFn = typeof opts.spillFn === "function" ? opts.spillFn : null;
 
   const beforeChars = totalMessageChars(messages);
@@ -422,9 +423,12 @@ export async function compactMessagesProgressiveAsync(messages, opts = {}) {
   const spilledFiles = [];
   let trimmedCount = 0;
 
-  if (!forceHard && beforeChars <= charBudget) {
+  if (!forceHard && beforeChars <= rawBudget) {
     return { compacted: false, trimmedCount: 0, tier: 0, tiersApplied, spilledFiles, beforeChars, afterChars: beforeChars };
   }
+
+  // Hysteresis target: once triggered, compact down to <=68% of current/budget size to eliminate per-turn thrashing & maximize KV cache reuse!
+  const charBudget = Math.max(18_000, Math.min(rawBudget, Math.floor(beforeChars * hysteresisRatio)));
 
   const maybeSpill = async (idx, content) => {
     if (!spillFn || !content || content.includes(`${DSH_TOOL_CACHE_DIR}/`)) return null;
@@ -475,6 +479,35 @@ export async function compactMessagesProgressiveAsync(messages, opts = {}) {
             }
           } catch {
             // Keep unparseable args intact
+          }
+        } else if (tc?.function?.name === "edit_file" && typeof tc.function.arguments === "string" && tc.function.arguments.length > 1500) {
+          try {
+            const parsed = JSON.parse(tc.function.arguments);
+            if (typeof parsed.new_text === "string" && parsed.new_text.length > 800) {
+              tc.function.arguments = JSON.stringify({
+                path: parsed.path,
+                old_text: String(parsed.old_text || "").slice(0, 200),
+                new_text: `${parsed.new_text.slice(0, 250)}\n[... DSH tier 1: ${parsed.new_text.length} chars edited in ${parsed.path} ...]`,
+              });
+              trimmedCount += 1;
+              t1Changed = true;
+            }
+          } catch {
+            // ignore
+          }
+        } else if (tc?.function?.name === "bash" && typeof tc.function.arguments === "string" && tc.function.arguments.length > 2000) {
+          try {
+            const parsed = JSON.parse(tc.function.arguments);
+            if (typeof parsed.command === "string" && parsed.command.length > 1600) {
+              const orig = parsed.command.length;
+              tc.function.arguments = JSON.stringify({
+                command: `${parsed.command.slice(0, 350)}\n# [... DSH tier 1: ${orig}-char historical bash command compacted ...]\n${parsed.command.slice(-200)}`,
+              });
+              trimmedCount += 1;
+              t1Changed = true;
+            }
+          } catch {
+            // ignore
           }
         }
       }
@@ -733,7 +766,9 @@ export function computeStageDeadline(session, stage, opts = {}) {
     return Date.now() + allowed * 1000;
   }
   if (stage === "rework") {
-    const allowed = Math.max(60, left - wrapUpSec - 180);
+    // Cap a single rework round to <= 22% of total budget (max 40 min) so one rework never starves final verification/subsequent nodes
+    const cap = Math.min(totalBudget * 0.22, 2400);
+    const allowed = Math.max(60, Math.min(cap, left - wrapUpSec - 180));
     return Date.now() + allowed * 1000;
   }
   return session.deadlineMs;
