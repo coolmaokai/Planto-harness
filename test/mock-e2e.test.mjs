@@ -1114,3 +1114,57 @@ test("Unit: Compiled Contract Machine Checks (headings, columns, keys, zip entri
   assert.match(py, /required_keys/);
   assert.match(py, /required_zip_entries/);
 });
+
+test("E2E 12: Architect hitting maxTurns always gets a forced tool-free final synthesis turn (never freezes 0-char contract)", async () => {
+  let archTurns = 0;
+  let sawToolFreeArchitectTurn = false;
+  let workerSawContract = false;
+
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      archTurns += 1;
+      const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
+      if (!hasTools) {
+        sawToolFreeArchitectTurn = true;
+        return sendSse(res, {
+          content: "1. Deliverables: /app/out.txt\n3. Hard Constraints: MUST_PASS_ALL\n4. Objective: minimize cost",
+        });
+      }
+      // Keep calling read_file until maxTurns forces wrap-up!
+      return sendSse(res, { toolCalls: [{ name: "read_file", args: { path: "/app/spec.txt" } }] });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      return sendSse(res, { content: "VERDICT: PASS" });
+    }
+    if (msgText(body.messages[1]).includes("MUST_PASS_ALL")) {
+      workerSawContract = true;
+    }
+    if (body.messages.length === 2) {
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/out.txt", content: "MUST_PASS_ALL verified" } }] });
+    }
+    return sendSse(res, { content: "Status: done\nDelivered /app/out.txt." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "claude-opus-5-5", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 1 },
+  });
+
+  try {
+    const { outcome } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Solve /app/spec.txt -> /app/out.txt", limits: { agent_timeout_sec: 21600 } },
+      files: { "/app/spec.txt": "Requirement: MUST_PASS_ALL" },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(archTurns, 10, "Architect should run 9 tool turns + 1 forced tool-free wrap-up turn");
+    assert.equal(sawToolFreeArchitectTurn, true, "Final turn at maxTurns must strip tools so Architect emits contract");
+    assert.equal(workerSawContract, true, "Worker must receive non-empty frozen contract");
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});

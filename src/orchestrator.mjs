@@ -342,6 +342,8 @@ async function runAgentStage({
   let turns = 0;
   let lastPromptTokens = 0;
   let endedOnEmptyNudge = false;
+  let checkpointNudges = 0;
+  let sawBashWorkspaceWrite = false;
 
   const spillFn = dsh ? (idx, content) => dsh.spillToolOutput(idx, content) : null;
 
@@ -377,10 +379,16 @@ async function runAgentStage({
     const wrapUpMargin = phase === "worker" || phase === "direct" || phase.includes("rework")
       ? scaledWrapUp
       : Math.min(scaledWrapUp, 90);
-    const wrapUp = stageLeftSec !== null && stageLeftSec <= wrapUpMargin;
+    const turnLimitWrap = turns >= maxTurns;
+    const wrapUp = turnLimitWrap || (stageLeftSec !== null && stageLeftSec <= wrapUpMargin);
+    const wrapPrompt = phase === "architect"
+      ? "Turn/time budget reached for planning. Stop calling tools immediately and output the complete Frozen Engineering Acceptance Contract (all 6 sections: Deliverables Manifest, Source Inventory, ALL Hard Constraints G=1, Design Objective O', Verification Plan, and JSON Execution Spec) now."
+      : phase.includes("pmd_verify")
+        ? "Turn/time budget reached for blind verification. Stop calling tools immediately and output your final VERDICT: PASS, VERDICT: REWORK (with numbered defects), or VERDICT: UNDECIDABLE now."
+        : WRAP_UP_PROMPT;
 
-    if (wrapUp && messages.at(-1)?.content !== WRAP_UP_PROMPT) {
-      messages.push({ role: "user", content: WRAP_UP_PROMPT });
+    if (wrapUp && messages.at(-1)?.content !== wrapPrompt) {
+      messages.push({ role: "user", content: wrapPrompt });
     }
 
     let callSignal = session.abort.signal;
@@ -394,7 +402,7 @@ async function runAgentStage({
       reply = await llm.chat({
         session,
         messages,
-        tools,
+        tools: wrapUp ? [] : tools,
         toolChoice: wrapUp ? "none" : "auto",
         signal: callSignal,
         phase,
@@ -494,6 +502,14 @@ async function runAgentStage({
       });
       messages.push({ role: "tool", tool_call_id: call.id, content: result.text });
       if (result.image) attachedImages.push(result.image);
+      if (
+        call.function.name === "bash"
+        && !result.failed
+        && /(?:output\/|submission\.zip|wrote|written|saved|generated|built)\b/i.test(`${call.function.arguments || ""}\n${result.text || ""}`)
+        && /\.(?:zip|xlsx|docx|pdf|ifc|dxf|csv|json|md|py)\b/i.test(`${call.function.arguments || ""}\n${result.text || ""}`)
+      ) {
+        sawBashWorkspaceWrite = true;
+      }
     }
 
     const totalLeft = session.secondsLeft();
@@ -501,20 +517,22 @@ async function runAgentStage({
       messages.at(-1).content += `\n[Task time remaining: ${Math.max(0, Math.floor(totalLeft / 60))} min]`;
     }
 
-    // DSH Deliverable Checkpoint Gate (mirrors DSH Office builtin-runtime.cjs)
+    // DSH Deliverable Checkpoint Gate (mirrors DSH Office builtin-runtime.cjs; capped to max 2 gentle reminders, never spams after bash/write_file output!)
     const isWritePhase = !readOnly && (phase.includes("worker") || phase.includes("rework"));
-    const hasWorkspaceOutput = [...session.touchedFiles].some((p) => !String(p).startsWith("/tmp/"));
-    const checkpointTurn = phase.includes("rework") ? 4 : 10;
+    const hasWorkspaceOutput = sawBashWorkspaceWrite || [...session.touchedFiles].some((p) => !String(p).startsWith("/tmp/"));
+    const checkpointTurn = phase.includes("rework") ? 8 : 12;
     if (
       isWritePhase
       && !hasWorkspaceOutput
+      && checkpointNudges < 2
       && turns >= checkpointTurn
-      && (turns === checkpointTurn || (turns - checkpointTurn) % 5 === 0)
+      && (turns === checkpointTurn || turns === checkpointTurn + 10)
       && messages.at(-1)?.role === "tool"
     ) {
+      checkpointNudges += 1;
       const targetHint = targetDeliverables.length ? ` (${targetDeliverables.join(", ")})` : "";
-      messages.at(-1).content += `\n\n[DSH DELIVERABLE CHECKPOINT - Turn ${turns}] No final deliverable has been written outside /tmp yet! STOP extra exploration right now and immediately generate & write a complete, verified feasible (G=1) v1 deliverable${targetHint} to the exact required output path within the next 2 turns. Optimize O' only AFTER v1 is safely saved on disk.`;
-      session.log(`[${phase}] injected DSH Deliverable Checkpoint at turn ${turns}`);
+      messages.at(-1).content += `\n\n[DSH DELIVERABLE CHECKPOINT ${checkpointNudges}/2 - Turn ${turns}] No final deliverable has been detected outside /tmp yet. Aim to build & write a complete, verified feasible (G=1) v1 deliverable${targetHint} to the exact required output path soon, then iterate to optimize O'.`;
+      session.log(`[${phase}] injected DSH Deliverable Checkpoint ${checkpointNudges}/2 at turn ${turns}`);
     }
 
     if (attachedImages.length > 0) {
@@ -997,7 +1015,7 @@ export async function solveTask(session, llm, opts = {}) {
     readOnly: true,
     stageDeadlineMs: computeStageDeadline(session, "architect"),
     updateSessionSummary: false,
-    maxTurns: 8,
+    maxTurns: 10,
     agentId: "architect",
     agentName: "Lead Architect",
     agentRole: "architect",
