@@ -92,18 +92,26 @@ export function compileContractMachineChecks(explicitChecks = []) {
  * Build a read-only Python preflight script that inspects every candidate path + compiled contract checks
  * inside the task container without modifying any file on disk.
  */
-export function buildMachineAuditPython(candidatePaths = [], workdir = "/app", compiledChecks = []) {
+export function buildMachineAuditPython(candidatePaths = [], workdir = "/app", compiledChecks = [], baselineFiles = []) {
   const pathsJson = JSON.stringify(candidatePaths);
   const workdirJson = JSON.stringify(workdir);
   const checksJson = JSON.stringify(compiledChecks || []);
+  const baselineJson = JSON.stringify(
+    (Array.isArray(baselineFiles) ? baselineFiles : []).slice(0, 400).map((f) => ({
+      abs: f.abs,
+      bytes: f.bytes,
+      mtime_ns: f.mtime_ns ?? null,
+    })),
+  );
 
   return `python3 - <<'__DSH_AUDIT_EOF__'
-import csv, hashlib, io, json, os, py_compile, re, sys, tempfile, zipfile
+import ast, csv, hashlib, io, json, os, py_compile, re, sys, tempfile, zipfile
 from pathlib import Path
 
 candidates = ${pathsJson}
 workdir = ${workdirJson}
 compiled_checks = ${checksJson}
+baseline_files = ${baselineJson}
 
 STUB_RE = re.compile(r"(todo|tbd|placeholder|coming soon|待补充|占位|敬请期待)", re.I)
 
@@ -171,8 +179,10 @@ def check_xlsx(path):
                         if isinstance(v, str) and any(tok in v for tok in err_tokens):
                             issues.append(f"Excel error {v!r} at {name}!{cell.coordinate}")
         info["formula_cells"] = formula_cells
-        if formula_cells > 0 and cached_missing == formula_cells:
-            issues.append(f"All {formula_cells} Excel formulas lack cached evaluated values (recalculate with LibreOffice if grader reads cached values)")
+        if cached_missing > 0:
+            info["uncached_formulas"] = cached_missing
+        if formula_cells > 0 and cached_missing >= max(1, int(formula_cells * 0.5)):
+            issues.append(f"{cached_missing}/{formula_cells} Excel formulas lack cached evaluated values (recalculate with LibreOffice or write evaluated numbers so graders reading data_only=True do not see None)")
     except ImportError:
         info["note"] = "openpyxl not installed; skipped deep xlsx scan"
     except Exception as exc:
@@ -325,8 +335,10 @@ def check_ifc(path):
             model = ifcopenshell.open(path)
             info["schema"] = model.schema
             info["entities"] = len(list(model))
-            if info["entities"] < 5:
-                issues.append("IFC model has fewer than 5 entities")
+            products = list(model.by_type("IfcProduct"))
+            info["products"] = len(products)
+            if info["entities"] < 5 or info["products"] == 0:
+                issues.append(f"IFC model invalid or empty (entities={info['entities']}, IfcProduct={info['products']})")
         except ImportError:
             info["note"] = "ifcopenshell not installed; header checked only"
     except Exception as exc:
@@ -338,9 +350,19 @@ def check_py(path):
     info = {}
     try:
         py_compile.compile(path, doraise=True)
+        src = Path(path).read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=path)
+        defs = sum(1 for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
+        stmts = len(tree.body)
         info["syntax"] = "ok"
+        info["top_statements"] = stmts
+        info["defs"] = defs
+        if stmts == 0:
+            issues.append("Python file has 0 executable statements")
+        elif re.search(r"raise\\s+NotImplementedError\\b", src) and len(src) < 1200:
+            issues.append("Python file contains unimplemented NotImplementedError stub")
     except Exception as exc:
-        issues.append(f"Python syntax error: {exc}")
+        issues.append(f"Python syntax/AST error: {exc}")
     return info, issues
 
 def check_text_formats(path, ext, raw_bytes):
@@ -501,8 +523,59 @@ def inspect_file(p):
         rec["issues"] = issues[:20]
     return rec
 
-report = {"workdir": workdir, "audited": [], "hard_failures": []}
-for p in candidates:
+# Zero-Token Workspace Source-Mutation & Newly Created Deliverable Diff against Stage 0.5 baseline
+new_files = []
+modified_inputs = []
+deleted_inputs = []
+if baseline_files:
+    base_map = {b["abs"]: b for b in baseline_files if b.get("abs")}
+    skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache"}
+    seen_now = set()
+    scan_roots = [workdir]
+    if os.path.isdir("/app/output") and os.path.abspath("/app/output") != os.path.abspath(workdir):
+        scan_roots.append("/app/output")
+    for sroot in scan_roots:
+        if not os.path.isdir(sroot):
+            continue
+        for dirpath, dirnames, filenames in os.walk(sroot):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+            for fn in sorted(filenames):
+                full = os.path.join(dirpath, fn)
+                if os.path.islink(full):
+                    continue
+                seen_now.add(full)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                if full in base_map:
+                    b = base_map[full]
+                    if (b.get("bytes") is not None and st.st_size != b.get("bytes")) or (b.get("mtime_ns") is not None and st.st_mtime_ns != b.get("mtime_ns")):
+                        modified_inputs.append({"path": full, "old_bytes": b.get("bytes"), "new_bytes": st.st_size})
+                else:
+                    new_files.append(full)
+    for b_abs in sorted(base_map.keys()):
+        if b_abs not in seen_now and not os.path.exists(b_abs):
+            deleted_inputs.append(b_abs)
+
+# Auto-include up to 12 newly created workspace deliverable files in audit even if filename differed from Architect guess
+all_candidates = list(candidates)
+seen_c = {os.path.normpath(p if os.path.isabs(p) else os.path.join(workdir, p)) for p in all_candidates}
+for nf in new_files[:12]:
+    norm_nf = os.path.normpath(nf)
+    if norm_nf not in seen_c:
+        seen_c.add(norm_nf)
+        all_candidates.append(norm_nf)
+
+report = {
+    "workdir": workdir,
+    "audited": [],
+    "hard_failures": [],
+    "new_files": new_files[:30],
+    "modified_inputs": modified_inputs[:30],
+    "deleted_inputs": deleted_inputs[:30],
+}
+for p in all_candidates:
     abs_p = p if os.path.isabs(p) else os.path.normpath(os.path.join(workdir, p))
     r = inspect_file(abs_p)
     report["audited"].append(r)
@@ -527,6 +600,7 @@ export async function runMachineDeliverableAudit(
     compiledChecks = [],
     workerSummary = "",
     excludeInputPaths = [],
+    baselineFiles = [],
   },
 ) {
   const candidates = collectCandidatePaths({
@@ -536,19 +610,22 @@ export async function runMachineDeliverableAudit(
     workerSummary,
     excludeInputPaths,
   });
-  if (candidates.length === 0) {
+  if (candidates.length === 0 && (!Array.isArray(baselineFiles) || baselineFiles.length === 0)) {
     return {
       ran: false,
       candidateCount: 0,
       hardFailures: [],
       existingFiles: [],
+      newFiles: [],
+      modifiedInputs: [],
+      deletedInputs: [],
       parsed: null,
       reportText: "(No explicit file paths extracted for machine preflight; PMD Verifier must discover deliverables via bash.)",
     };
   }
 
   try {
-    const cmd = buildMachineAuditPython(candidates, session.workdir, compiledChecks);
+    const cmd = buildMachineAuditPython(candidates, session.workdir, compiledChecks, baselineFiles);
     const res = await session.exec(cmd, 60);
     if (res.exit_code !== 0) {
       return {
@@ -586,16 +663,31 @@ export async function runMachineDeliverableAudit(
       };
     }
     const hardFailures = Array.isArray(parsed.hard_failures) ? parsed.hard_failures : [];
+    const newFiles = Array.isArray(parsed.new_files) ? parsed.new_files : [];
+    const modifiedInputs = Array.isArray(parsed.modified_inputs) ? parsed.modified_inputs : [];
+    const deletedInputs = Array.isArray(parsed.deleted_inputs) ? parsed.deleted_inputs : [];
     const existingFiles = (parsed.audited || [])
       .filter((a) => a.exists && a.kind === "file")
       .map((a) => ({ path: a.path, sizeBytes: a.size_bytes || 0, sha256: a.sha256 || null, issues: a.issues || [] }));
 
     const lines = [
-      `Audited ${candidates.length} candidate path(s); existing files: ${existingFiles.length}; machine hard-failure count: ${hardFailures.length}.`,
+      `Audited ${(parsed.audited || []).length} path(s) (${candidates.length} named + ${newFiles.length} newly created); existing files: ${existingFiles.length}; machine hard-failure count: ${hardFailures.length}.`,
     ];
     if (hardFailures.length > 0) {
       lines.push("MACHINE HARD FAILURES (MUST RESOLVE):");
       for (const f of hardFailures.slice(0, 25)) lines.push(`- ${f}`);
+    }
+    if (modifiedInputs.length > 0 || deletedInputs.length > 0) {
+      lines.push("PRE-EXISTING SOURCE FILE MUTATIONS (verify whether each edit/deletion was explicitly authorized by the task!):");
+      for (const m of modifiedInputs.slice(0, 20)) {
+        lines.push(`- [MODIFIED INPUT] ${m.path} (${m.old_bytes}B -> ${m.new_bytes}B)`);
+      }
+      for (const d of deletedInputs.slice(0, 20)) {
+        lines.push(`- [DELETED INPUT] ${d}`);
+      }
+    }
+    if (newFiles.length > 0) {
+      lines.push(`Newly Created Workspace Files (${newFiles.length}): ${newFiles.slice(0, 15).join(", ")}`);
     }
     lines.push("Detailed File Audit:");
     for (const item of parsed.audited || []) {
@@ -612,11 +704,14 @@ export async function runMachineDeliverableAudit(
     }
     return {
       ran: true,
-      candidateCount: candidates.length,
+      candidateCount: (parsed.audited || []).length,
       hardFailures,
       existingFiles,
+      newFiles,
+      modifiedInputs,
+      deletedInputs,
       parsed,
-      reportText: lines.join("\n").slice(0, 8000),
+      reportText: lines.join("\n").slice(0, 9000),
     };
   } catch (err) {
     return {
@@ -740,10 +835,13 @@ if os.path.isdir(root):
             ext_counts[ext] += 1
             if len(files) < max_files:
                 try:
-                    sz = os.path.getsize(full)
+                    st = os.stat(full)
+                    sz = st.st_size
+                    mtime_ns = st.st_mtime_ns
                 except OSError:
                     sz = -1
-                files.append({"rel": rel, "abs": full, "bytes": sz, "ext": ext})
+                    mtime_ns = None
+                files.append({"rel": rel, "abs": full, "bytes": sz, "mtime_ns": mtime_ns, "ext": ext})
             else:
                 truncated = True
 
@@ -761,20 +859,28 @@ export async function runWorkspaceInventoryScan(session) {
   const empty = { ran: false, totalFiles: 0, hasVisualAssets: false, hasSpreadsheets: false, files: [], reportText: "" };
   if (!session) return empty;
   try {
-    const res = await session.exec(buildWorkspaceInventoryPython(session.workdir, 160), 20);
+    const res = await session.exec(buildWorkspaceInventoryPython(session.workdir, 300), 20);
     if (res.exit_code !== 0) return empty;
-    const parsed = JSON.parse(String(res.output || "").trim());
+    const rawInv = String(res.output || "").trim();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(rawInv);
+    } catch {
+      const lastJson = rawInv.split(/\r?\n/).reverse().find((l) => l.trim().startsWith("{") && l.trim().endsWith("}"));
+      if (lastJson) parsed = JSON.parse(lastJson.trim());
+    }
+    if (!parsed) return empty;
     const files = Array.isArray(parsed?.files) ? parsed.files : [];
     const exts = parsed?.ext_counts || {};
-    const visualExts = [".pdf", ".png", ".jpg", ".jpeg", ".webp", ".dxf", ".ifc", ".svg"];
+    const visualExts = [".pdf", ".png", ".jpg", ".jpeg", ".webp", ".dxf", ".ifc", ".svg", ".fcstd"];
     const sheetExts = [".xlsx", ".xls", ".csv", ".tsv"];
     const hasVisualAssets = visualExts.some((e) => Number(exts[e]) > 0);
     const hasSpreadsheets = sheetExts.some((e) => Number(exts[e]) > 0);
 
     const lines = [
-      `Workspace root: \`${parsed.workdir}\` — **${parsed.total_files} file(s)** discovered${parsed.truncated ? " (showing first 160)" : ""}.`,
+      `Workspace root: \`${parsed.workdir}\` — **${parsed.total_files} file(s)** discovered${parsed.truncated ? " (showing first 300)" : ""}.`,
       `File types: ${Object.entries(exts).map(([k, v]) => `${k}(${v})`).join(", ") || "(none)"}`,
-      ...files.map((f) => `- \`${f.abs}\` (${f.bytes} B)`),
+      ...files.slice(0, 160).map((f) => `- \`${f.abs}\` (${f.bytes} B)`),
     ];
     return {
       ran: true,
@@ -803,4 +909,7 @@ export const PHYSICAL_ENGINEERING_CHECKLIST = `Universal Physical-Engineering Ha
 - **Electrical**: Check system voltage (line-to-line vs line-to-neutral, √3 factors), load diversity/demand factors, voltage drop limits (feeder + branch), duct-bank/ambient/grouping ampacity derating, short-circuit/protection coordination, interconnection/witness-test/PTO/backfeed gating criteria, and takeoff BOM completeness.
 - **Mechanical / MEP / Fire**: Verify 3D geometric clearances and zero clashes (cable tray, busway, chilled-water piping, ductwork, structural steel, sprinkler heads, offset grids), flow/pressure-drop/heat-rejection sizing, life-cycle cost NPV discount assumptions, and simulation convergence/mesh/validation criteria.
 - **Requirement Traceability & Cross-Consistency**: Exhaustively enumerate EVERY governing code clause, addendum, revision note, BIM/IFC property, and specification criterion across ALL workspace files before designing (never drop a governing requirement). Before finishing, run a dedicated self-audit script re-opening every final deliverable on disk to assert exact numerical agreement between solver outputs, spreadsheets, registers, CAD/DXF labels, and memos.
-- **Deliverable Craftsmanship & Visual Audit**: Prefer regular files (no symlinks), ensure Excel workbooks (including those packed inside .zip archives) have zero #REF!/#VALUE!/#NAME?/#DIV/0! errors and evaluated cached values, verify ZIP internal layout exactly matches specification, execute any submitted generator script end-to-end, and when producing PDFs/DXFs/plots render key pages to PNG and inspect them visually with \`view_image\`.`;
+- **Minimax Dual-Interpretation Robustness**: Whenever a specification or dataset presents two plausible interpretations (e.g., gross vs. net section/weight, boundary sign convention, or nominal vs. conservative assumption), check in Python whether a low-cost design satisfies **BOTH** interpretations with \`G = 1\` simultaneously before settling on a brittle single-interpretation optimum.
+- **3D Spatial Clash & Clearance Proof**: For 3D CAD/BIM/IFC/MEP routing or site-layout models, always run a standalone Python 3D bounding-box / mesh clash & clearance verification script proving zero clashes and every clearance >= required minimum with buffer, plus multi-view orthogonal renders (plan + X/Y cross-sections).
+- **Evidence Provenance Honesty & Non-Overclaiming**: NEVER fabricate or substitute a missing run ID, test record, setup input file, calibration certificate, or sign-off from a filename or unrelated file. When a governing SOP/procedure requires a record, identifier, or setup input that is genuinely ABSENT from the file server or MCP apps, explicitly document its exact absence and resulting compliance/closure limitation; NEVER claim a review/checklist item is closed when a prerequisite is missing. When stating a restriction or negative disposition, explicitly state BOTH (a) the complete scope of all prior/current/planned results covered by the restriction, AND (b) what existing certifications/baselines remain unaffected (plus what an inter-metric comparison leaves undetermined).
+- **Deliverable Craftsmanship & Visual Audit**: Prefer regular files (no symlinks), ensure Excel workbooks (including those packed inside .zip archives) have zero #REF!/#VALUE!/#NAME?/#DIV/0! errors and evaluated cached values, verify ZIP internal layout exactly matches specification, execute any submitted generator script end-to-end, never silently alter pre-existing read-only source files unless explicitly requested, and when producing PDFs/DXFs/plots render key pages to PNG and inspect them visually with \`view_image\`.`;

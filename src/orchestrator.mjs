@@ -21,6 +21,7 @@ import {
   CLOSURE,
   VERDICT,
   chooseExecutionMode,
+  classifyTaskArchetype,
   classifyTaskComplexity,
   compactMessagesProgressiveAsync,
   computeStageDeadline,
@@ -30,6 +31,7 @@ import {
   freezeEngineeringContract,
   nextHigherEffort,
   parseBlindVerdict,
+  resolveModelContextProfile,
   shouldEscalateReview,
 } from "./dsh-governance.mjs";
 import {
@@ -48,11 +50,26 @@ import {
 const RESULT_CHARS = Number(process.env.TOOL_RESULT_CHARS || 24_000);
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MiB raw cap for view_image multimodal blocks
 const WRAP_UP_SEC = Number(process.env.WRAP_UP_SEC || 240);
-const COMPACT_AT_TOKENS = Number(process.env.COMPACT_AT_TOKENS || 420_000);
-const TIER3_AT_TOKENS = Number(process.env.TIER3_AT_TOKENS || 650_000);
 const BATCH_TOOL_OUTPUT_CAP = Number(process.env.BATCH_TOOL_OUTPUT_CAP || 64_000);
 const MAX_NUDGES = 3;
 const MIN_STAGE_SEC = 120;
+
+/**
+ * Final-Message Completeness Guard:
+ * For tasks where `final_message.md` is graded directly, never let a terse rework patch note
+ * ("Fixed issues 1 and 2.") wipe out an earlier comprehensive executive engineering summary!
+ */
+export function mergeFinalSummary(prevSummary = "", reworkSummary = "") {
+  const prev = String(prevSummary || "").trim();
+  const next = String(reworkSummary || "").trim();
+  if (!next) return prev;
+  if (!prev) return next;
+  const looksTersePatch = next.length < 500 && prev.length > 1000;
+  if (looksTersePatch) {
+    return `${prev}\n\n---\n### Post-Audit Updates & Final Verified Disposition\n${next}`;
+  }
+  return next;
+}
 
 const IMAGE_MIME = {
   ".png": "image/png",
@@ -289,9 +306,16 @@ async function executeToolCall({ session, mcp, dsh, fn, readOnly, agentId, agent
         out = { text: `edited ${args.path} (${r.replacements} replacement(s), now ${r.size} bytes)`, failed: false };
       }
     } else if (mcp.handles(fn.name)) {
-      const res = await mcp.execute(fn.name, args);
-      const isErr = /^error:/i.test(String(res || "").trim());
-      out = { text: clipOutput(res), failed: isErr };
+      if (readOnly && mcp.isMutatingCall(fn.name, args)) {
+        out = {
+          text: `[DSH MCP Broker] error: mutating MCP call \`${fn.name}\` is blocked during read-only stage (${agentRole}). Use read-only discovery tools only.`,
+          failed: true,
+        };
+      } else {
+        const res = await mcp.execute(fn.name, args);
+        const isErr = /^error:/i.test(String(res || "").trim());
+        out = { text: clipOutput(res), failed: isErr };
+      }
     } else {
       out = { text: `error: unknown tool "${fn.name}"`, failed: true };
     }
@@ -337,7 +361,11 @@ async function runAgentStage({
   stageKind = "initial",
   effortOverride = null,
   targetDeliverables = [],
+  contextProfile = null,
 }) {
+  const ctx = contextProfile || resolveModelContextProfile(llm?.model);
+  const compactAtTokens = ctx.compactAt;
+  const tier3AtTokens = ctx.tier3At;
   const tools = [...makeBuiltinTools(readOnly), ...mcp.getOpenAITools()];
   const toolFailCounts = new Map();
   let nudges = 0;
@@ -372,17 +400,17 @@ async function runAgentStage({
     turns += 1;
     if (session.abort.signal.aborted) throw new Cancelled();
 
-    // Proactive 4-tier context compaction with High-Retention Memory:
-    //   - Tier 1+2 (lossless disk spill + old script arg trimming) triggers at COMPACT_AT_TOKENS (50k), keeping last 10 messages intact and preserving ALL turns.
-    //   - Destructive Tier 3 turn-folding triggers ONLY under extreme pressure (>= TIER3_AT_TOKENS = 180k) and NEVER during Stage 1 Architect!
+    // Proactive 4-tier context compaction with Model-Aware Adaptive Memory:
+    //   - Tier 1+2 (lossless disk spill + old script arg trimming) triggers at model-scaled compactAtTokens, preserving ALL turns.
+    //   - Destructive Tier 3 turn-folding triggers ONLY under extreme pressure (>= tier3AtTokens) and NEVER during Stage 1 Architect!
     const estTokens = Math.max(estimateMessageTokens(messages), lastPromptTokens);
-    const shouldCompact = estTokens >= COMPACT_AT_TOKENS
-      && (turns - lastCompactTurn >= 2 || estTokens >= Math.floor(COMPACT_AT_TOKENS * 1.25));
+    const shouldCompact = estTokens >= compactAtTokens
+      && (turns - lastCompactTurn >= 2 || estTokens >= Math.floor(compactAtTokens * 1.25));
     if (shouldCompact) {
-      const allowTier3 = phase !== "architect" && estTokens >= TIER3_AT_TOKENS;
+      const allowTier3 = phase !== "architect" && estTokens >= tier3AtTokens;
       const c = await compactMessagesProgressiveAsync(messages, {
         keepRecent: 10,
-        charBudget: Math.floor(COMPACT_AT_TOKENS * 2.5),
+        charBudget: Math.floor(compactAtTokens * 2.5),
         hysteresisRatio: 0.72,
         allowTier3,
         spillFn,
@@ -390,7 +418,7 @@ async function runAgentStage({
       if (c.compacted) {
         lastCompactTurn = turns;
         session.log(
-          `[${phase}] proactive compaction tiers=[${c.tiersApplied.join(",")}] allowT3=${allowTier3} trimmed=${c.trimmedCount} spilled=${c.spilledFiles.length} (${c.beforeChars}->${c.afterChars} chars, est=${estTokens})`,
+          `[${phase}] proactive compaction tiers=[${c.tiersApplied.join(",")}] allowT3=${allowTier3} trimmed=${c.trimmedCount} spilled=${c.spilledFiles.length} (${c.beforeChars}->${c.afterChars} chars, est=${estTokens}/${compactAtTokens})`,
         );
         lastPromptTokens = Math.min(lastPromptTokens, estimateMessageTokens(messages));
       }
@@ -447,7 +475,7 @@ async function runAgentStage({
           forceHard: true,
           allowTier3: allowT3,
           keepRecent: 6,
-          charBudget: Math.floor(COMPACT_AT_TOKENS * 1.8),
+          charBudget: Math.min(130_000, Math.floor(compactAtTokens * 1.8)),
           spillFn,
         });
         if (c.compacted) {
@@ -507,12 +535,12 @@ async function runAgentStage({
       head = text;
       // On transient empty replies: NEVER wipe working memory with forceHard Tier-3 fold!
       // Only run gentle Tier 1+2 compaction if repeated or actually above token threshold.
-      if (!text.trim() && (nudges >= 2 || estTokens >= COMPACT_AT_TOKENS)) {
+      if (!text.trim() && (nudges >= 2 || estTokens >= compactAtTokens)) {
         const c = await compactMessagesProgressiveAsync(messages, {
           forceHard: false,
           allowTier3: false,
           keepRecent: 8,
-          charBudget: Math.floor(COMPACT_AT_TOKENS * 2.0),
+          charBudget: Math.floor(compactAtTokens * 2.0),
           spillFn,
         });
         if (c.compacted) {
@@ -675,6 +703,9 @@ async function executeSpecialistNode({
   fastReject,
   allowIntermediateFastPass,
   isTerminalNode,
+  contextProfile,
+  archetype,
+  mcpDiscovery = "",
 }) {
   const upstreamRecords = (spec.deps || []).map((depId) => completedMap.get(depId)).filter(Boolean);
   const handoffBlock = dsh.formatThreeSegmentHandoff(upstreamRecords);
@@ -717,11 +748,12 @@ async function executeSpecialistNode({
   let undecidableStreak = 0;
 
   let workerMessages = [
-    { role: "system", content: buildWorkerSystemPrompt(session.workdir, mcpSection, totalMinutes, specialists.length > 1 ? spec : null, Boolean(workspaceInv?.hasVisualAssets)) },
+    { role: "system", content: buildWorkerSystemPrompt(session.workdir, mcpSection, totalMinutes, specialists.length > 1 ? spec : null, Boolean(workspaceInv?.hasVisualAssets), archetype) },
     { role: "user", content: buildInitialUserContent() },
   ];
 
-  const excludeInputPaths = (workspaceInv?.files || []).map((f) => f.abs).filter(Boolean);
+  const baselineFiles = Array.isArray(workspaceInv?.files) ? workspaceInv.files : [];
+  const excludeInputPaths = baselineFiles.map((f) => f.abs).filter(Boolean);
 
   session.log(`[DSH] Executing specialist ${spec.id} (${spec.name}) -> ${spec.deliverable || "(contract deliverables)"}`);
   let workerRes = await runAgentStage({
@@ -742,6 +774,7 @@ async function executeSpecialistNode({
     stageKind: "initial",
     effortOverride: currentEffort,
     targetDeliverables: nodeDeliverables,
+    contextProfile,
   });
 
   let workerSummary = workerRes.text;
@@ -763,9 +796,10 @@ async function executeSpecialistNode({
       compiledChecks: nodeCompiledChecks,
       workerSummary,
       excludeInputPaths,
+      baselineFiles,
     });
     session.log(
-      `[DSH] Machine Preflight (${spec.id}) round ${round}: ran=${machineAudit.ran} candidates=${machineAudit.candidateCount} existing=${machineAudit.existingFiles.length} hard_failures=${machineAudit.hardFailures.length}`,
+      `[DSH] Machine Preflight (${spec.id}) round ${round}: ran=${machineAudit.ran} candidates=${machineAudit.candidateCount} existing=${machineAudit.existingFiles.length} new=${machineAudit.newFiles?.length || 0} modifiedInputs=${machineAudit.modifiedInputs?.length || 0} hard_failures=${machineAudit.hardFailures.length}`,
     );
 
     // ---- CAS Snapshot & Automatic G=1 Regression Rollback Guard ----
@@ -795,6 +829,7 @@ async function executeSpecialistNode({
         compiledChecks: nodeCompiledChecks,
         workerSummary,
         excludeInputPaths,
+        baselineFiles,
       });
     } else if (machineAudit.existingFiles.length > 0) {
       const snap = await dsh.captureDeliverableSnapshot(
@@ -827,22 +862,23 @@ async function executeSpecialistNode({
     } else {
       // Fresh conversation — zero worker reasoning trace (Clean-Room Veil of Ignorance)
       const verifyMessages = [
-        { role: "system", content: buildPmdVerifierSystemPrompt(session.workdir, mcpSection, Boolean(workspaceInv?.hasVisualAssets)) },
+        { role: "system", content: buildPmdVerifierSystemPrompt(session.workdir, mcpSection, Boolean(workspaceInv?.hasVisualAssets), archetype) },
         {
           role: "user",
           content: [
             "## Original Engineering Task",
             session.instruction,
             ...(workspaceInv?.ran ? ["", "## Zero-Token Workspace Source Manifest (for Gate 1 Corpus Coverage Audit)", workspaceInv.reportText] : []),
+            ...(mcpDiscovery ? ["", "## Zero-Token MCP World Discovery Map (verify zero missed emails/calendar/app state)", mcpDiscovery] : []),
             "",
             `## Frozen Engineering Acceptance Contract (sha256: ${contract.sha256})`,
             contract.raw,
             ...(spec.task ? ["", `## Audited Specialist Node: ${spec.name} (${spec.title})`, spec.task] : []),
             "",
-            "## Zero-Token Deep Compiled Machine Preflight Audit Report (objective disk + inner-ZIP checks)",
+            "## Zero-Token Deep Compiled Machine Preflight Audit Report (objective disk + inner-ZIP + source-mutation diff checks)",
             machineAudit.reportText,
             "",
-            "## Worker's Delivery Summary (untrusted — verify via Clean-Room independent recomputation from raw inputs)",
+            "## Worker's Delivery Summary (untrusted — verify via Clean-Room independent recomputation from raw inputs AND check Gate 5 completeness)",
             workerSummary || "(no summary provided)",
           ].join("\n"),
         },
@@ -864,6 +900,7 @@ async function executeSpecialistNode({
         agentRole: "pmd",
         round,
         stageKind: "review",
+        contextProfile,
       });
       verdict = enforceMachineHardGate(parseBlindVerdict(verifyRes.text), machineAudit);
       if (verdict.overriddenPass) {
@@ -953,16 +990,19 @@ async function executeSpecialistNode({
       break;
     }
 
-    // DSH Three-Segment Fresh Handoff when prior worker context is very heavy or stalled
+    // DSH Three-Segment Fresh Handoff when prior worker context is very heavy or stalled (model-context scaled!)
+    const freshTokenCap = contextProfile?.freshHandoffAt || 240_000;
     const needFreshHandoff =
       workerRes.endedOnEmptyNudge
-      || workerRes.lastPromptTokens >= 240_000
+      || workerRes.lastPromptTokens >= freshTokenCap
       || workerMessages.length >= 110;
 
     const missingAllDeliverables = machineAudit.ran && machineAudit.existingFiles.length === 0;
     const directBuildBanner = missingAllDeliverables
       ? `\n\n[DSH DIRECT BUILD MODE — CRITICAL] ZERO target workspace deliverables exist on disk yet (${nodeDeliverables.join(", ") || "check Frozen Contract"})! DO NOT re-read raw source documents one by one. Your extracted files and solver scripts are ALREADY on disk in /tmp/! Within the next 3 turns, write a clean Python builder script via \`write_file\` into /tmp/build_deliverables.py and execute it via \`bash\` to generate EVERY required workspace deliverable on disk, then verify it.`
       : "";
+
+    const finalMsgNote = "\n\n[FINAL MESSAGE COMPLETENESS REQUIREMENT] Your final reply replaces the session's final_message (which may be directly graded!). Always return a COMPLETE, SELF-CONTAINED engineering executive summary containing all final answers, verified numerical results, dispositions, missing-evidence statements, and deliverable paths — NEVER a terse 'Fixed defects 1-2' patch note!";
 
     const escalationNote = escalatedNow
       ? `\n\n[DSH Autonomous Escalation] Reasoning effort has been escalated to \`${currentEffort}\`. Carefully re-derive governing physics/code equations from scratch and eliminate every remaining defect.`
@@ -978,7 +1018,7 @@ async function executeSpecialistNode({
         nodeId: spec.id,
       });
       workerMessages = [
-        { role: "system", content: buildWorkerSystemPrompt(session.workdir, mcpSection, totalMinutes, specialists.length > 1 ? spec : null, Boolean(workspaceInv?.hasVisualAssets)) },
+        { role: "system", content: buildWorkerSystemPrompt(session.workdir, mcpSection, totalMinutes, specialists.length > 1 ? spec : null, Boolean(workspaceInv?.hasVisualAssets), archetype) },
         {
           role: "user",
           content: [
@@ -995,9 +1035,9 @@ async function executeSpecialistNode({
             machineAudit.reportText,
             "",
             `## Independent PMD Blind Audit Rejected Delivery (Round ${round}/${dynamicMaxRework})`,
-            "Reuse valid analysis/solver scripts already saved in /tmp or workspace instead of starting from scratch, fix EVERY defect below (starting with missing deliverables & [HARD CONSTRAINT] items), verify the final deliverables on disk, and reply with an updated summary.",
+            "Reuse valid analysis/solver scripts already saved in /tmp or workspace instead of starting from scratch, fix EVERY defect below (starting with missing deliverables & [HARD CONSTRAINT] items), verify the final deliverables on disk, and reply with a complete updated summary.",
             "",
-            verdict.gaps + directBuildBanner + escalationNote,
+            verdict.gaps + directBuildBanner + escalationNote + finalMsgNote,
           ].join("\n"),
         },
       ];
@@ -1007,9 +1047,9 @@ async function executeSpecialistNode({
         role: "user",
         content: [
           `## Independent PMD Blind Audit Rejected Delivery (Round ${round}/${dynamicMaxRework})`,
-          "Fix every defect listed below, starting with [HARD CONSTRAINT] and [FORMAT/MISSING] items, then re-verify your updated deliverables before replying with an updated delivery summary.",
+          "Fix every defect listed below, starting with [HARD CONSTRAINT], [PROVENANCE/SCOPE], and [FORMAT/MISSING] items, then re-verify your updated deliverables before replying with a complete updated delivery summary.",
           "",
-          verdict.gaps + directBuildBanner + escalationNote,
+          verdict.gaps + directBuildBanner + escalationNote + finalMsgNote,
         ].join("\n"),
       });
     }
@@ -1032,8 +1072,10 @@ async function executeSpecialistNode({
       stageKind: "rework",
       effortOverride: currentEffort,
       targetDeliverables: nodeDeliverables,
+      contextProfile,
     });
-    workerSummary = workerRes.text || workerSummary;
+    workerSummary = mergeFinalSummary(workerSummary, workerRes.text);
+    if (isTerminalNode && workerSummary) session.summary = workerSummary;
   }
 
   // Final post-rework safety guard: if last rework regressed from a verified CAS snapshot without another verify round, restore CAS!
@@ -1046,6 +1088,7 @@ async function executeSpecialistNode({
       compiledChecks: nodeCompiledChecks,
       workerSummary,
       excludeInputPaths,
+      baselineFiles,
     });
     if (postAudit.ran && postAudit.hardFailures.length > finalBest.hardFailureCount) {
       const rb = await dsh.restoreBestSnapshot(
@@ -1081,19 +1124,21 @@ export async function solveTask(session, llm, opts = {}) {
   const fastReject = opts.fastReject ?? (String(process.env.DSH_FAST_REJECT ?? "true").toLowerCase() !== "false");
   const allowIntermediateFastPass = opts.allowIntermediateFastPass ?? (String(process.env.DSH_FAST_PASS_INTERMEDIATE ?? "false").toLowerCase() === "true");
   const multiSpecialistEnabled = opts.multiSpecialist ?? (String(process.env.DSH_MULTI_SPECIALIST ?? "true").toLowerCase() !== "false");
-  const dagConcurrency = Math.max(1, Math.min(2, Number(opts.dagConcurrency ?? process.env.DSH_DAG_CONCURRENCY ?? 1)));
+  const dagConcurrency = Math.max(1, Math.min(2, Number(opts.dagConcurrency ?? process.env.DSH_DAG_CONCURRENCY ?? 2)));
   const totalMinutes = session.budgetSec !== null ? Math.round(session.budgetSec / 60) : null;
+  const contextProfile = resolveModelContextProfile(llm.model, process.env);
 
   const dsh = new DshOfficeState(session, { persistToTask: mode !== "direct" || opts.persistToTask === true });
 
   session.log(
-    `[DSH] session=${session.id} mode=${mode} model=${llm.model} workdir=${session.workdir} budget=${totalMinutes ?? "untimed"}m fastReject=${fastReject} multiSpec=${multiSpecialistEnabled}`,
+    `[DSH] session=${session.id} mode=${mode} model=${llm.model} ctx=${Math.round(contextProfile.contextWindow / 1000)}k(compact=${Math.round(contextProfile.compactAt / 1000)}k/t3=${Math.round(contextProfile.tier3At / 1000)}k) workdir=${session.workdir} budget=${totalMinutes ?? "untimed"}m fastReject=${fastReject} multiSpec=${multiSpecialistEnabled} dagConc=${dagConcurrency}`,
   );
 
   // Stage 0: Connect task MCP servers (documents, spreadsheets, email, CAD)
   const mcp = new McpRegistry(session);
   await mcp.connectAll();
   const mcpSection = mcp.getPromptSection();
+  const mcpDiscovery = mcp.getReadOnlyDiscoverySummary();
 
   // ---- Fast Direct Mode (smoke / MCP checks / explicit direct) ----
   if (mode === "direct") {
@@ -1114,6 +1159,7 @@ export async function solveTask(session, llm, opts = {}) {
       agentId: "direct",
       agentName: "Direct Engineer",
       agentRole: "employee",
+      contextProfile,
     });
     session.log(formatLedgerSummary(session, dsh));
     return directRes.text || session.summary;
@@ -1122,9 +1168,14 @@ export async function solveTask(session, llm, opts = {}) {
   // ---- Full DSH Office v1.9.0 Deep Hard-Governance Pipeline ----
   const complexity = classifyTaskComplexity(session.instruction);
   const workspaceInv = await runWorkspaceInventoryScan(session);
-  if (workspaceInv.ran) {
+  const archetype = classifyTaskArchetype({
+    instruction: session.instruction,
+    workspaceInv,
+    hasMcp: mcp.getToolCount() > 0,
+  });
+  if (workspaceInv.ran || mcpDiscovery) {
     session.log(
-      `[DSH] Stage 0.5: Zero-Token Workspace Inventory discovered ${workspaceInv.totalFiles} file(s) (visual=${workspaceInv.hasVisualAssets}, sheets=${workspaceInv.hasSpreadsheets})`,
+      `[DSH] Stage 0.5: Dual Inventory discovered ${workspaceInv.totalFiles} workspace file(s) (visual=${workspaceInv.hasVisualAssets}, sheets=${workspaceInv.hasSpreadsheets}) & ${mcp.getToolCount()} MCP tool(s) | archetype(rubric=${archetype.isRubricOrMemo}, spatial3D=${archetype.isSpatial3D}, quant=${archetype.isQuantitativeDesign})`,
     );
   }
 
@@ -1132,12 +1183,21 @@ export async function solveTask(session, llm, opts = {}) {
     `[DSH] Stage 1/3: Architect freezing Engineering Acceptance Contract (multiSpecialistHint=${complexity.suggestMultiSpecialist})`,
   );
 
-  const archUserPrompt = workspaceInv.ran
-    ? `${session.instruction}\n\n---\n## Zero-Token Workspace File Manifest (inspect ALL governing specs, drawings, addenda, and models listed below)\n${workspaceInv.reportText}`
-    : session.instruction;
+  const archPromptParts = [session.instruction];
+  if (workspaceInv.ran) {
+    archPromptParts.push(
+      "\n---\n## Zero-Token Workspace File Manifest (inspect ALL governing specs, drawings, addenda, and models listed below)\n" + workspaceInv.reportText,
+    );
+  }
+  if (mcpDiscovery) {
+    archPromptParts.push(
+      "\n---\n## Zero-Token MCP World Discovery Map (query relevant read-only apps before freezing contract!)\n" + mcpDiscovery,
+    );
+  }
+  const archUserPrompt = archPromptParts.join("\n");
 
   const archMessages = [
-    { role: "system", content: buildArchitectSystemPrompt(session.workdir, mcpSection, complexity, workspaceInv.hasVisualAssets) },
+    { role: "system", content: buildArchitectSystemPrompt(session.workdir, mcpSection, complexity, workspaceInv.hasVisualAssets, archetype) },
     { role: "user", content: archUserPrompt },
   ];
   const archRes = await runAgentStage({
@@ -1155,8 +1215,15 @@ export async function solveTask(session, llm, opts = {}) {
     agentName: "Lead Architect",
     agentRole: "architect",
     stageKind: "initial",
+    contextProfile,
   });
   const contract = freezeEngineeringContract(archRes.text);
+  const finalArchetype = classifyTaskArchetype({
+    instruction: session.instruction,
+    workspaceInv,
+    hasMcp: mcp.getToolCount() > 0,
+    deliverables: contract.deliverables,
+  });
 
   // Smart Multi-Specialist DAG Guard:
   // Only split into 2-3 specialists when >= 2 specialists own DISTINCT real workspace deliverables outside /tmp/
@@ -1247,6 +1314,9 @@ export async function solveTask(session, llm, opts = {}) {
             fastReject,
             allowIntermediateFastPass,
             isTerminalNode,
+            contextProfile,
+            archetype: finalArchetype,
+            mcpDiscovery,
           });
           completedMap.set(spec.id, res.record);
           if (res.summary) {

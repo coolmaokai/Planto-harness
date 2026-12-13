@@ -52,6 +52,23 @@ export function parseMcpMessages(bodyText) {
   return out;
 }
 
+/** Heuristic classifier: true if an MCP tool name appears strictly read-only (safe for Architect/PMD discovery). */
+export function isReadOnlyMcpTool(toolName = "") {
+  const n = String(toolName || "").toLowerCase();
+  if (!n) return false;
+  const mutating = /(^|_)(send|create|write|update|delete|remove|edit|post|reply|forward|move|copy|save|set|put|add|insert|append|schedule|cancel|mark|archive|trash|close|approve|reject|submit|modify|patch|rename|upload|draft|compose|book|invite|clear|reset|drop|exec|run)(_|$)/i;
+  if (mutating.test(n)) return false;
+  const readonly = /(^|_)(list|get|read|search|find|query|inspect|status|info|view|fetch|check|count|show|describe|inbox|folder|folders|messages|threads|events|calendars|sheets|cells|pages|summary|outline|metadata|properties|export_text|extract)(_|$)/i;
+  return readonly.test(n);
+}
+
+/** True if an MCP tool name clearly performs a write/mutation action (blocked during read-only stages). */
+export function isMutatingMcpTool(toolName = "") {
+  const n = String(toolName || "").toLowerCase();
+  if (!n) return false;
+  return /(^|_)(send|create|write|update|delete|remove|edit|post|reply|forward|move|copy|save|set|put|add|insert|append|schedule|cancel|mark|archive|trash|close|approve|reject|submit|modify|patch|rename|upload|draft|compose|book|invite|clear|reset|drop)(_|$)/i.test(n);
+}
+
 /** Sanitize one segment of a function name to safe `[a-zA-Z0-9_-]` chars. */
 function sanitizeSegment(raw) {
   return String(raw || "tool").replace(/[^a-zA-Z0-9_-]/g, "_").replace(/_+/g, "_").replace(/^_|_$/g, "") || "tool";
@@ -312,6 +329,39 @@ export class McpRegistry {
       lines.push(`- ${name} (${srv.tools.length} tools): ${preview}`);
     }
     return lines.join("\n");
+  }
+
+  /**
+   * Stage 0.5 Zero-Token MCP World Discovery Map:
+   * Lists connected MCP servers and highlights read-only inspection tools so Architect & PMD
+   * never overlook emails, drafts, calendar invites, spreadsheets, or CAD/BIM apps stored in MCP worlds.
+   */
+  getReadOnlyDiscoverySummary() {
+    if (this.mode === "none" || this.servers.size === 0) return "";
+    const lines = [
+      `Connected MCP world servers (${this.servers.size} server(s), ${this.getToolCount()} total tools):`,
+    ];
+    for (const [name, srv] of this.servers.entries()) {
+      const ro = srv.tools.filter((t) => isReadOnlyMcpTool(t.name)).map((t) => t.name);
+      const mutCount = srv.tools.filter((t) => isMutatingMcpTool(t.name)).length;
+      const roPreview = ro.length
+        ? ro.slice(0, 14).join(", ") + (ro.length > 14 ? `, ... (+${ro.length - 14} more)` : "")
+        : srv.tools.slice(0, 8).map((t) => t.name).join(", ");
+      lines.push(`- **${name}** (${srv.tools.length} tools; ${mutCount} mutating): read-only discovery -> \`${roPreview}\``);
+    }
+    lines.push("MANDATORY: Inspect all relevant read-only MCP sources (e.g. inbox/sent/drafts/calendar/project apps) BEFORE freezing the contract or issuing PASS; do NOT mutate MCP state during read-only stages.");
+    return lines.join("\n");
+  }
+
+  /** Check whether a direct or catalog MCP tool call would mutate state (used to enforce read-only Architect/PMD). */
+  isMutatingCall(toolName, args = {}) {
+    if (this.mode === "direct" && this.directMap.has(toolName)) {
+      return isMutatingMcpTool(this.directMap.get(toolName).tool.name);
+    }
+    if (this.mode === "catalog" && toolName === "mcp_call") {
+      return isMutatingMcpTool(args?.tool || "");
+    }
+    return false;
   }
 
   handles(toolName) {

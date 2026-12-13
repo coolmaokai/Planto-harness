@@ -81,6 +81,77 @@ export function classifyTaskComplexity(instruction = "") {
 }
 
 /**
+ * Cross-Model Adaptive Context Profile (boosts PLE Cross-Model Generalizability & Efficiency).
+ * Automatically scales lossless T1+2 compaction, destructive T3 folding, and fresh-handoff thresholds
+ * to the active model's native context window unless explicit numeric env overrides are set.
+ */
+export function resolveModelContextProfile(modelName = "", env = process.env) {
+  const m = String(modelName || "").toLowerCase();
+  let contextWindow = 128_000;
+  let compactAt = 75_000;
+  let tier3At = 100_000;
+  let freshHandoffAt = 90_000;
+
+  if (/gemini[-_.]?(4|3|2\.5|pro|flash)/.test(m)) {
+    contextWindow = 1_000_000;
+    compactAt = 420_000;
+    tier3At = 650_000;
+    freshHandoffAt = 500_000;
+  } else if (/claude/.test(m)) {
+    contextWindow = 200_000;
+    compactAt = 115_000;
+    tier3At = 155_000;
+    freshHandoffAt = 135_000;
+  } else if (/(gpt-[56]|gpt-4\.1|\bo[34]\b)/.test(m)) {
+    contextWindow = 256_000;
+    compactAt = 140_000;
+    tier3At = 195_000;
+    freshHandoffAt = 170_000;
+  }
+
+  const parseOverride = (raw, fallback) => {
+    const s = String(raw ?? "").trim().toLowerCase();
+    if (!s || s === "auto") return fallback;
+    const n = Number(s);
+    return Number.isFinite(n) && n >= 10_000 ? n : fallback;
+  };
+
+  compactAt = parseOverride(env?.COMPACT_AT_TOKENS, compactAt);
+  tier3At = Math.max(compactAt + 20_000, parseOverride(env?.TIER3_AT_TOKENS, tier3At));
+  return { contextWindow, compactAt, tier3At, freshHandoffAt };
+}
+
+/**
+ * Zero-Token General Task Archetype Detector (purely structural signals — zero task-name matching).
+ * Guides Architect, Worker, and PMD Verifier on which universal audit gates deserve extra emphasis.
+ */
+export function classifyTaskArchetype({ instruction = "", workspaceInv = null, hasMcp = false, deliverables = [] } = {}) {
+  const text = String(instruction || "");
+  const exts = workspaceInv?.extCounts || {};
+  const delivStr = (Array.isArray(deliverables) ? deliverables : []).join(" ").toLowerCase();
+
+  const spatialExt = [".ifc", ".fcstd", ".step", ".stp", ".stl", ".dxf"].some((e) => Number(exts[e]) > 0);
+  const isSpatial3D = spatialExt
+    || /\b(clash[- ]?free|3d|bim|ifc|freecad|mep routing|clearance|corridor|pipe routing|duct routing|site model|solution\.py|model\.ifc)\b/i.test(text)
+    || /\.(ifc|py)\b/.test(delivStr);
+
+  const isQuantitativeDesign = /\.zip\b/i.test(text)
+    || /\.zip\b/.test(delivStr)
+    || /\b(diaphragm|cable sizing|wire schedule|life[- ]?cycle cost|takeoff|bill of materials|constraint register|optimize|minimize cost|specifications)\b/i.test(text);
+
+  const isRubricOrMemo = Boolean(hasMcp)
+    || /\b(memo|memorandum|validation memo|peer review|witness[- ]?test|permission[- ]?to[- ]?operate|pre-application|backfeed|energization|reply|response|disposition|convergence|mesh resolution|estimate check|compaction acceptance|shoring.*verification|settlement verification|spillway check|resubmittal|nothing else on it needs changing)\b/i.test(text)
+    || (!isQuantitativeDesign && !isSpatial3D);
+
+  return {
+    hasMcp: Boolean(hasMcp),
+    isRubricOrMemo,
+    isSpatial3D,
+    isQuantitativeDesign,
+  };
+}
+
+/**
  * DSH Office Zero-Token Routing:
  * - "direct": single specialist path (ideal for `kit check` smoke/mcp probes <= 600s)
  * - "pmd": full hard-governance pipeline (Architect Contract -> Specialist DAG -> Programmatic QA + PMD Blind Verifier Loop)

@@ -13,6 +13,7 @@ import { isAllowedMcpUrl, requiredText } from "../src/protocol.mjs";
 import {
   CLOSURE,
   VERDICT,
+  classifyTaskArchetype,
   classifyTaskComplexity,
   compactMessagesProgressive,
   compactMessagesProgressiveAsync,
@@ -20,8 +21,11 @@ import {
   freezeEngineeringContract,
   nextHigherEffort,
   parseBlindVerdict,
+  resolveModelContextProfile,
   resolveSpecialistDag,
 } from "../src/dsh-governance.mjs";
+import { isMutatingMcpTool, isReadOnlyMcpTool } from "../src/mcp-client.mjs";
+import { mergeFinalSummary } from "../src/orchestrator.mjs";
 import {
   DSH_BLACKBOARD_PATH,
   DSH_HANDOFF_PATH,
@@ -1273,7 +1277,7 @@ test("E2E 13: Stage 0.5 Zero-Token Workspace Inventory injects manifest & visual
     assert.equal(workerSawMarginPolicy, true, "Worker must receive Asymmetric Safety Margin & view_image guidance");
     assert.equal(pmdSawManifest, true, "PMD Verifier must receive Workspace Source Manifest for Gate 1 Corpus Audit");
     assert.equal(pmdSawCleanRoomRule, true, "PMD Verifier must enforce Clean-Room Rule & Gate 3 Safety Margin Stress Test");
-    assert.ok(logs.some((l) => l.includes("Stage 0.5: Zero-Token Workspace Inventory discovered 2 file(s)")));
+    assert.ok(logs.some((l) => l.includes("Stage 0.5:") && l.includes("discovered 2")));
   } finally {
     srv.wss.close();
     await mockLlm.close();
@@ -1541,6 +1545,284 @@ test("E2E 17: Single-Turn Batch Guard spills oversized parallel read_file burst 
     assert.equal(sawBatchGuardNotice, true, "Parallel read_file burst (>64k chars) must be trimmed/spilled by DSH Batch Guard");
     assert.ok(logs.some((l) => l.includes("DSH Batch Guard trimmed 6/6")));
     assert.equal(vfs.get("/app/out.txt")?.toString("utf8"), "BATCH_GUARD_OK");
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("Unit: v0.9.0 Cross-Model adaptive context profiles, task archetype detector, MCP read/write classifier & Final-Message Guard", () => {
+  // Adaptive context profiles across model families
+  const gem = resolveModelContextProfile("google-cloud/gemini-4-neon", { COMPACT_AT_TOKENS: "auto", TIER3_AT_TOKENS: "auto" });
+  assert.equal(gem.contextWindow, 1_000_000);
+  assert.equal(gem.compactAt, 420_000);
+  assert.equal(gem.tier3At, 650_000);
+
+  const claude = resolveModelContextProfile("google-cloud/claude-opus-5-5", { COMPACT_AT_TOKENS: "auto" });
+  assert.equal(claude.contextWindow, 200_000);
+  assert.equal(claude.compactAt, 115_000);
+  assert.equal(claude.tier3At, 155_000);
+
+  const custom = resolveModelContextProfile("gemini-4-neon", { COMPACT_AT_TOKENS: "90000", TIER3_AT_TOKENS: "150000" });
+  assert.equal(custom.compactAt, 90_000);
+  assert.equal(custom.tier3At, 150_000);
+
+  // Task archetype detection
+  const spatial = classifyTaskArchetype({ instruction: "Write clash-free 3D MEP routing in output/solution.py", workspaceInv: { extCounts: { ".ifc": 1 } }, hasMcp: false });
+  assert.equal(spatial.isSpatial3D, true);
+
+  const memo = classifyTaskArchetype({ instruction: "Write validation memo for E119 test; nothing else on it needs changing.", workspaceInv: { extCounts: { ".pdf": 3 } }, hasMcp: true });
+  assert.equal(memo.isRubricOrMemo, true);
+  assert.equal(memo.hasMcp, true);
+
+  // MCP read-only vs mutating classifier
+  assert.equal(isReadOnlyMcpTool("list_messages"), true);
+  assert.equal(isReadOnlyMcpTool("search_emails"), true);
+  assert.equal(isMutatingMcpTool("send_email"), true);
+  assert.equal(isMutatingMcpTool("delete_event"), true);
+  assert.equal(isMutatingMcpTool("list_messages"), false);
+
+  // Final-Message Completeness Guard
+  const richPrev = "Executive Memo: " + "Detailed validated engineering findings and dispositions. ".repeat(30);
+  const tersePatch = "Status: done\nFixed defects 1 and 2.";
+  const merged = mergeFinalSummary(richPrev, tersePatch);
+  assert.match(merged, /Executive Memo:/);
+  assert.match(merged, /Post-Audit Updates & Final Verified Disposition/);
+  assert.match(merged, /Fixed defects 1 and 2/);
+
+  const fullReplacement = "Status: done\n" + "Complete self-contained updated executive validation memo covering all items.".repeat(15);
+  assert.equal(mergeFinalSummary(richPrev, fullReplacement), fullReplacement);
+
+  // Verify v0.9.0 Machine Preflight script includes baseline mutation diff, IFC IfcProduct check & Python AST check
+  const pyScript = buildMachineAuditPython(["/app/output/solution.py"], "/app", [], [{ abs: "/app/inputs/spec.pdf", bytes: 1000, mtime_ns: 12345 }]);
+  assert.match(pyScript, /modified_inputs/);
+  assert.match(pyScript, /IfcProduct/);
+  assert.match(pyScript, /ast\.parse/);
+});
+
+test("E2E 18: Stage 0.5 MCP World Discovery Map + Read-Only MCP Broker blocks mutating MCP calls during Architect & PMD", async () => {
+  let archSawMcpMap = false;
+  let archBlockedSend = false;
+  let pmdSawMcpMap = false;
+  let mailSendCalls = 0;
+
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    const user1 = msgText(body.messages[1]);
+    if (sys.includes("Lead Engineering Architect")) {
+      if (user1.includes("Zero-Token MCP World Discovery Map") && user1.includes("list_messages")) archSawMcpMap = true;
+      if (body.messages.length === 2) {
+        // Architect tries both read-only list_messages AND forbidden mutating send_email
+        return sendSse(res, {
+          toolCalls: [
+            { name: "mail__list_messages", args: {} },
+            { name: "mail__send_email", args: { to: "boss@example.com", body: "oops" } },
+          ],
+        });
+      }
+      const allTools = body.messages.filter((m) => m.role === "tool").map(msgText).join("\n");
+      if (allTools.includes("[DSH MCP Broker]") && allTools.includes("blocked during read-only stage")) archBlockedSend = true;
+      return sendSse(res, { content: "1. Deliverables: /app/output/memo.md" });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      if (user1.includes("Zero-Token MCP World Discovery Map")) pmdSawMcpMap = true;
+      return sendSse(res, { content: "Checks Executed:\n- Verified MCP & memo.\nVERDICT: PASS" });
+    }
+    // Worker writes memo AND invokes mail__send_email legitimately
+    if (body.messages.length === 2) {
+      return sendSse(res, {
+        toolCalls: [
+          { name: "write_file", args: { path: "/app/output/memo.md", content: "# Memo\nReviewed inbox amendment." } },
+          { name: "mail__send_email", args: { to: "client@example.com", body: "Final memo ready." } },
+        ],
+      });
+    }
+    return sendSse(res, { content: "Status: done\nDelivered /app/output/memo.md and sent reply." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-neon", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 1 },
+  });
+
+  try {
+    const { outcome } = await runMockEvaluator({
+      port: srv.port,
+      task: {
+        instruction: "Check mail inbox and write /app/output/memo.md then reply by email.",
+        limits: { agent_timeout_sec: 21600 },
+        mcp_servers: [{ name: "mail", url: "http://127.0.0.1:8000/mcp" }],
+      },
+      onHttp: (req) => {
+        const rpc = JSON.parse(Buffer.from(req.body_b64 || "", "base64").toString("utf8") || "{}");
+        const replyJson = (obj, status = 200) => ({
+          ok: true,
+          status,
+          headers: { "Content-Type": "application/json" },
+          body_b64: Buffer.from(JSON.stringify(obj), "utf8").toString("base64"),
+          truncated: false,
+        });
+        if (rpc.method === "initialize") return replyJson({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18" } });
+        if (rpc.method === "notifications/initialized") return { ok: true, status: 202, headers: {}, body_b64: "", truncated: false };
+        if (rpc.method === "tools/list") {
+          return replyJson({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              tools: [
+                { name: "list_messages", description: "List inbox emails", inputSchema: { type: "object", properties: {} } },
+                { name: "send_email", description: "Send an email", inputSchema: { type: "object", properties: { to: { type: "string" }, body: { type: "string" } } } },
+              ],
+            },
+          });
+        }
+        if (rpc.method === "tools/call") {
+          if (rpc.params.name === "send_email") mailSendCalls += 1;
+          return replyJson({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "ok" }] } });
+        }
+        return replyJson({ jsonrpc: "2.0", id: rpc.id, result: {} });
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(archSawMcpMap, true, "Architect must receive Stage 0.5 MCP World Discovery Map");
+    assert.equal(archBlockedSend, true, "Read-only MCP Broker must block mutating mail__send_email during Architect");
+    assert.equal(pmdSawMcpMap, true, "PMD Verifier must receive Stage 0.5 MCP World Discovery Map");
+    assert.equal(mailSendCalls, 1, "Only Worker (not Architect) should execute mutating send_email");
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("E2E 19: PMD Gate 5 Provenance Audit + Final-Message Guard preserves rich executive summary when rework is terse", async () => {
+  let pmdSawGate5 = false;
+  let pmdRound = 0;
+
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, { content: "1. Deliverables: /app/output/validation_memo.md" });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      pmdRound += 1;
+      if (sys.includes("Gate 5 — Evidence Provenance Honesty") && sys.includes("Missing-Evidence Honesty")) pmdSawGate5 = true;
+      if (pmdRound === 1) {
+        return sendSse(res, { content: "VERDICT: REWORK\n1. [PROVENANCE/SCOPE] Explicitly state Run ID is absent from file server." });
+      }
+      return sendSse(res, { content: "Checks Executed:\n- Gate 5 provenance & scope verified.\nVERDICT: PASS" });
+    }
+    const lastText = msgText(body.messages.at(-1));
+    if (lastText.includes("Independent PMD Blind Audit Rejected")) {
+      return sendSse(res, { toolCalls: [{ name: "edit_file", args: { path: "/app/output/validation_memo.md", old_text: "draft", new_text: "Run ID is absent from file server." } }] });
+    }
+    if (body.messages.at(-1)?.role === "tool" && lastText.includes("edited /app/output/validation_memo.md")) {
+      // Simulate a terse rework patch reply — Final-Message Guard must preserve the rich executive summary!
+      return sendSse(res, { content: "Status: done\nUpdated memo to state Run ID is absent." });
+    }
+    if (body.messages.length === 2) {
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/output/validation_memo.md", content: "# Validation Memo\ndraft" } }] });
+    }
+    return sendSse(res, {
+      content: "Status: done\n## Complete Executive Validation Findings\n" + "Detailed verified numbers, thermal lag +13 min, uncertainty bounds, and scope disposition. ".repeat(20),
+    });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-neon", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 2 },
+  });
+
+  try {
+    const { outcome } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Write validation memo at /app/output/validation_memo.md", limits: { agent_timeout_sec: 21600 } },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(pmdSawGate5, true, "PMD Verifier must enforce Gate 5 Provenance/Anti-Overclaiming audit");
+    assert.match(outcome.final_message, /Complete Executive Validation Findings/, "Final-Message Guard must preserve rich executive findings");
+    assert.match(outcome.final_message, /Post-Audit Updates & Final Verified Disposition/);
+    assert.match(outcome.final_message, /Run ID is absent/);
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("E2E 20: Machine Preflight reports PRE-EXISTING SOURCE FILE MUTATIONS & auto-audits newly created workspace files to PMD", async () => {
+  let pmdSawMutationWarning = false;
+  let pmdSawNewFile = false;
+
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    const user1 = msgText(body.messages[1]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, { content: "1. Deliverables: /app/output/final_memo.md" });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      if (user1.includes("PRE-EXISTING SOURCE FILE MUTATIONS") && user1.includes("[MODIFIED INPUT] /app/specs/original.pdf")) pmdSawMutationWarning = true;
+      if (user1.includes("Newly Created Workspace Files") && user1.includes("/app/output/extra_memo.docx")) pmdSawNewFile = true;
+      return sendSse(res, { content: "Checks Executed:\n- Audited source mutations & newly created files.\nVERDICT: PASS" });
+    }
+    if (body.messages.length === 2) {
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/output/final_memo.md", content: "# Final Memo\nVerified." } }] });
+    }
+    return sendSse(res, { content: "Status: done\nDelivered memo." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-neon", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 1 },
+  });
+
+  try {
+    const { outcome } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Write /app/output/final_memo.md; do not modify existing server files.", limits: { agent_timeout_sec: 21600 } },
+      onExec: (cmd) => {
+        if (cmd.includes("__DSH_INV_EOF__")) {
+          return {
+            exit_code: 0,
+            output: JSON.stringify({
+              workdir: "/app",
+              total_files: 1,
+              truncated: false,
+              ext_counts: { ".pdf": 1 },
+              files: [{ rel: "specs/original.pdf", abs: "/app/specs/original.pdf", bytes: 5000, mtime_ns: 1000, ext: ".pdf" }],
+            }),
+            truncated: false,
+            timed_out: false,
+          };
+        }
+        if (cmd.includes("__DSH_AUDIT_EOF__")) {
+          return {
+            exit_code: 0,
+            output: JSON.stringify({
+              workdir: "/app",
+              audited: [
+                { path: "/app/output/final_memo.md", exists: true, kind: "file", size_bytes: 24, issues: [] },
+                { path: "/app/output/extra_memo.docx", exists: true, kind: "file", size_bytes: 12000, issues: [] },
+              ],
+              hard_failures: [],
+              new_files: ["/app/output/final_memo.md", "/app/output/extra_memo.docx"],
+              modified_inputs: [{ path: "/app/specs/original.pdf", old_bytes: 5000, new_bytes: 5120 }],
+              deleted_inputs: [],
+            }),
+            truncated: false,
+            timed_out: false,
+          };
+        }
+        return { exit_code: 0, output: "", truncated: false, timed_out: false };
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(pmdSawMutationWarning, true, "PMD must receive PRE-EXISTING SOURCE FILE MUTATIONS warning");
+    assert.equal(pmdSawNewFile, true, "PMD must receive auto-discovered newly created workspace files");
   } finally {
     srv.wss.close();
     await mockLlm.close();
