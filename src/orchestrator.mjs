@@ -48,8 +48,8 @@ import {
 const RESULT_CHARS = Number(process.env.TOOL_RESULT_CHARS || 24_000);
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MiB raw cap for view_image multimodal blocks
 const WRAP_UP_SEC = Number(process.env.WRAP_UP_SEC || 240);
-const COMPACT_AT_TOKENS = Number(process.env.COMPACT_AT_TOKENS || 180_000);
-const TIER3_AT_TOKENS = Number(process.env.TIER3_AT_TOKENS || 320_000);
+const COMPACT_AT_TOKENS = Number(process.env.COMPACT_AT_TOKENS || 420_000);
+const TIER3_AT_TOKENS = Number(process.env.TIER3_AT_TOKENS || 650_000);
 const BATCH_TOOL_OUTPUT_CAP = Number(process.env.BATCH_TOOL_OUTPUT_CAP || 64_000);
 const MAX_NUDGES = 3;
 const MIN_STAGE_SEC = 120;
