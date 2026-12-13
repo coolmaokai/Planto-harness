@@ -191,12 +191,23 @@ export function freezeEngineeringContract(rawText) {
     }
   }
 
-  const deliverables = [...new Set(
+  let deliverables = [...new Set(
     (Array.isArray(parsed?.deliverables) ? parsed.deliverables : [])
       .map((d) => (typeof d === "string" ? d : d?.path || d?.deliverable || ""))
       .map((s) => String(s || "").trim())
       .filter(Boolean),
   )];
+  // Fallback: if Architect prose listed deliverable paths in Section 1 without valid Section 6 JSON, extract them cleanly
+  if (deliverables.length === 0 && text) {
+    const sec1 = text.split(/\n#{1,3}\s*2\.|\n\*{0,2}2\.\s+/)[0] || text.slice(0, 3000);
+    const rx = /(?:\/(?:filesystem|app|workspace|output)[^\s`'",;)\]]+\.(?:zip|docx|xlsx|pdf|ifc|dxf|csv|md|json|py|txt|html)|(?:^|[\s`('"])output\/[^\s`'",;)\]]+\.(?:zip|docx|xlsx|pdf|ifc|dxf|csv|md|json|py|txt|html))/gi;
+    const found = [];
+    for (const m of sec1.matchAll(rx)) {
+      const p = m[0].trim().replace(/^[`('"]+|[`'"),;.:\]]+$/g, "");
+      if (p && !p.startsWith("/tmp/")) found.push(p);
+    }
+    deliverables = [...new Set(found)].slice(0, 12);
+  }
   const compiledChecks = compileContractMachineChecks(parsed?.checks || []);
   const specialists = resolveSpecialistDag(parsed?.specialists || parsed?.hires || [], 3);
 

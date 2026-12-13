@@ -48,9 +48,9 @@ import {
 const RESULT_CHARS = Number(process.env.TOOL_RESULT_CHARS || 24_000);
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MiB raw cap for view_image multimodal blocks
 const WRAP_UP_SEC = Number(process.env.WRAP_UP_SEC || 240);
-const COMPACT_AT_TOKENS = Number(process.env.COMPACT_AT_TOKENS || 50_000);
-const TIER3_AT_TOKENS = Number(process.env.TIER3_AT_TOKENS || 180_000);
-const BATCH_TOOL_OUTPUT_CAP = Number(process.env.BATCH_TOOL_OUTPUT_CAP || 44_000);
+const COMPACT_AT_TOKENS = Number(process.env.COMPACT_AT_TOKENS || 180_000);
+const TIER3_AT_TOKENS = Number(process.env.TIER3_AT_TOKENS || 320_000);
+const BATCH_TOOL_OUTPUT_CAP = Number(process.env.BATCH_TOOL_OUTPUT_CAP || 64_000);
 const MAX_NUDGES = 3;
 const MIN_STAGE_SEC = 120;
 
@@ -598,20 +598,27 @@ async function runAgentStage({
     }
 
     const totalLeft = session.secondsLeft();
-    if (totalLeft !== null && messages.at(-1)?.role === "tool") {
-      messages.at(-1).content += `\n[Task time remaining: ${Math.max(0, Math.floor(totalLeft / 60))} min]`;
+    if (messages.at(-1)?.role === "tool") {
+      const remMin = totalLeft !== null ? `${Math.max(0, Math.floor(totalLeft / 60))} min` : "untimed";
+      const turnsLeft = maxTurns - turns;
+      const countdown = !readOnly && turnsLeft > 0 && turnsLeft <= 8
+        ? ` | FINAL ${turnsLeft} TURNS OF THIS STAGE — WRITE & VERIFY ALL DELIVERABLES ON DISK NOW!`
+        : "";
+      messages.at(-1).content += `\n[Stage turn ${turns}/${maxTurns} | Task time remaining: ${remMin}${countdown}]`;
     }
 
-    // DSH True-Disk Deliverable & Rework-Update Checkpoint Gate:
-    //   - Initial worker (or rework with missing deliverables): checks actual disk existence of workspace deliverables.
-    //   - Rework with pre-existing deliverables: checks whether rework actually UPDATED the target deliverables on disk!
+    // DSH 3-Tier True-Disk Deliverable & Rework-Update Pace Controller:
+    //   - Initial worker: Soft trigger at Turn 14, Hard Mandate at Turn 24, Emergency Mandate at Turn 36 if 0 deliverables exist on disk!
+    //   - Rework (missing deliverables): Turn 6 & Turn 14 Direct-Build enforcement.
+    //   - Rework (pre-existing deliverables): Turn 14 & Turn 26 Rework-Update enforcement (checks actual disk stat change!).
     const isWritePhase = !readOnly && (phase.includes("worker") || isReworkPhase);
-    const checkpointTurn = isReworkPhase && !reworkBaselineSig ? 8 : 16;
+    const checkTurns = isReworkPhase
+      ? (reworkBaselineSig ? [14, 26] : [6, 14, 24])
+      : [14, 24, 36];
     if (
       isWritePhase
-      && checkpointNudges < 2
-      && turns >= checkpointTurn
-      && (turns === checkpointTurn || turns === checkpointTurn + 12)
+      && checkpointNudges < checkTurns.length
+      && checkTurns.includes(turns)
       && messages.at(-1)?.role === "tool"
     ) {
       const targetHint = workspaceTargets.length ? ` (${workspaceTargets.join(", ")})` : "";
@@ -619,8 +626,8 @@ async function runAgentStage({
         const curSig = stageWorkspaceWrites > 0 ? "UPDATED_BY_TOOL" : await probeDeliverableSignature();
         if (curSig === reworkBaselineSig) {
           checkpointNudges += 1;
-          messages.at(-1).content += `\n\n[DSH REWORK UPDATE CHECKPOINT ${checkpointNudges}/2 - Turn ${turns}] NONE of your target workspace deliverables have been UPDATED on disk yet during this rework round${targetHint}! Stop open-ended investigation right now, apply the PMD fixes in your builder script, and regenerate the updated deliverables on disk within the next 3 turns.`;
-          session.log(`[${phase}] injected DSH Rework Update Checkpoint ${checkpointNudges}/2 at turn ${turns}`);
+          messages.at(-1).content += `\n\n[DSH REWORK UPDATE CHECKPOINT ${checkpointNudges}/${checkTurns.length} - Turn ${turns}/${maxTurns}] NONE of your target workspace deliverables have been UPDATED on disk yet during this rework round${targetHint}! Stop open-ended investigation right now, apply the PMD fixes in your builder script, and regenerate the updated deliverables on disk within the next 3 turns.`;
+          session.log(`[${phase}] injected DSH Rework Update Checkpoint ${checkpointNudges}/${checkTurns.length} at turn ${turns}`);
         }
       } else {
         let deliverableExistsOnDisk = stageWorkspaceWrites > 0
@@ -631,8 +638,9 @@ async function runAgentStage({
         }
         if (!deliverableExistsOnDisk) {
           checkpointNudges += 1;
-          messages.at(-1).content += `\n\n[DSH DELIVERABLE CHECKPOINT ${checkpointNudges}/2 - Turn ${turns}] NONE of your final workspace deliverables exist on disk yet${targetHint}! STOP extra source reading right now and immediately write a complete, compliant G=1 v1 deliverable to disk within the next 3 turns (using write_file for Python builder scripts in /tmp/*.py, then running them via bash). Optimize O' only AFTER v1 is safely saved on disk.`;
-          session.log(`[${phase}] injected DSH True-Disk Deliverable Checkpoint ${checkpointNudges}/2 at turn ${turns}`);
+          const strictness = checkpointNudges >= 2 ? "MANDATORY BUILD GATE" : "DELIVERABLE CHECKPOINT";
+          messages.at(-1).content += `\n\n[DSH ${strictness} ${checkpointNudges}/${checkTurns.length} - Turn ${turns}/${maxTurns}] ZERO final workspace deliverables exist on disk yet${targetHint}! DO NOT write another /tmp/inspect_*.py exploration script. Persist your verified facts to /tmp/.dsh-office/blackboard.md and IMMEDIATELY write & run /tmp/build_deliverables.py within the next 3 turns to generate a complete, G=1 compliant v1 deliverable on disk. Refine O' ONLY AFTER v1 exists on disk!`;
+          session.log(`[${phase}] injected DSH ${strictness} ${checkpointNudges}/${checkTurns.length} at turn ${turns}`);
         }
       }
     }
@@ -945,11 +953,11 @@ async function executeSpecialistNode({
       break;
     }
 
-    // DSH Three-Segment Fresh Handoff when prior worker context is heavy or stalled
+    // DSH Three-Segment Fresh Handoff when prior worker context is very heavy or stalled
     const needFreshHandoff =
       workerRes.endedOnEmptyNudge
-      || workerRes.lastPromptTokens >= 150_000
-      || workerMessages.length >= 60;
+      || workerRes.lastPromptTokens >= 240_000
+      || workerMessages.length >= 110;
 
     const missingAllDeliverables = machineAudit.ran && machineAudit.existingFiles.length === 0;
     const directBuildBanner = missingAllDeliverables
@@ -1142,7 +1150,7 @@ export async function solveTask(session, llm, opts = {}) {
     readOnly: true,
     stageDeadlineMs: computeStageDeadline(session, "architect"),
     updateSessionSummary: false,
-    maxTurns: 10,
+    maxTurns: 12,
     agentId: "architect",
     agentName: "Lead Architect",
     agentRole: "architect",

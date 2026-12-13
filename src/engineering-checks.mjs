@@ -561,16 +561,28 @@ export async function runMachineDeliverableAudit(
       };
     }
     let parsed = null;
+    const rawOut = String(res.output || "").trim();
     try {
-      parsed = JSON.parse(String(res.output || "").trim());
+      parsed = JSON.parse(rawOut);
     } catch {
+      // Tolerate harmless Python warnings printed ahead of the final JSON report line
+      const lastJsonLine = rawOut.split(/\r?\n/).reverse().find((l) => l.trim().startsWith("{") && l.trim().endsWith("}"));
+      if (lastJsonLine) {
+        try {
+          parsed = JSON.parse(lastJsonLine.trim());
+        } catch {
+          parsed = null;
+        }
+      }
+    }
+    if (!parsed || typeof parsed !== "object") {
       return {
-        ran: true,
+        ran: false,
         candidateCount: candidates.length,
         hardFailures: [],
         existingFiles: [],
         parsed: null,
-        reportText: String(res.output || "").slice(0, 6000),
+        reportText: rawOut.slice(0, 6000),
       };
     }
     const hardFailures = Array.isArray(parsed.hard_failures) ? parsed.hard_failures : [];
@@ -634,7 +646,7 @@ export function runProgrammaticFastReview({
 } = {}) {
   const hardFailures = [...(machineAudit?.hardFailures || [])];
 
-  if (machineAudit?.ran && Array.isArray(expectedDeliverables) && expectedDeliverables.length > 0) {
+  if (machineAudit?.ran && machineAudit?.parsed && Array.isArray(expectedDeliverables) && expectedDeliverables.length > 0) {
     const existingSet = new Set((machineAudit.existingFiles || []).map((f) => path.posix.normalize(f.path).toLowerCase()));
     for (const exp of expectedDeliverables) {
       const norm = path.posix.normalize(String(exp || "").trim()).toLowerCase();

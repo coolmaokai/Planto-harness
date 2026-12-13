@@ -470,7 +470,7 @@ test("E2E 4: Full DSH-PMD 3-stage hard governance (Architect -> Buggy Worker -> 
     assert.match(outcome.final_message, /1\.75/);
     assert.ok(phasesObserved.includes("architect"));
     assert.ok(phasesObserved.includes("worker"));
-    assert.ok(phasesObserved.filter((p) => p === "pmd_verify").length === 4); // 2 rounds * (read_file + verdict)
+    assert.equal(phasesObserved.filter((p) => p === "pmd_verify").length, 4, `phases=${phasesObserved.join(",")}`); // 2 rounds * (read_file + verdict)
     assert.ok(logs.some((l) => l.includes("verdict=REWORK")));
     assert.ok(logs.some((l) => l.includes("verdict=PASS")));
     assert.ok(logs.some((l) => l.includes("[DSH-Ledger]")));
@@ -1162,7 +1162,7 @@ test("E2E 12: Architect hitting maxTurns always gets a forced tool-free final sy
       files: { "/app/spec.txt": "Requirement: MUST_PASS_ALL" },
     });
     assert.equal(outcome.type, "done");
-    assert.equal(archTurns, 10, "Architect should run 9 tool turns + 1 forced tool-free wrap-up turn");
+    assert.equal(archTurns, 12, "Architect should run 11 tool turns + 1 forced tool-free wrap-up turn");
     assert.equal(sawToolFreeArchitectTurn, true, "Final turn at maxTurns must strip tools so Architect emits contract");
     assert.equal(workerSawContract, true, "Worker must receive non-empty frozen contract");
   } finally {
@@ -1490,7 +1490,11 @@ test("E2E 16: Missing-deliverable rework injects Direct-Build Mode & Rework Upda
   }
 });
 
-test("E2E 17: Single-Turn Batch Guard spills oversized parallel read_file burst (>44k chars) without context explosion", async () => {
+test("E2E 17: Single-Turn Batch Guard spills oversized parallel read_file burst (>64k chars) & Architect fallback extracts deliverables", async () => {
+  // Unit check: freezeEngineeringContract fallback extracts Section 1 deliverable path even without Section 6 JSON
+  const proseContract = freezeEngineeringContract("1. Deliverables Manifest:\n- `/filesystem/electrical__lv_cable_sizing__blind/output/submission.zip`\n2. Source Inventory:\n- /filesystem/other/spec.pdf");
+  assert.deepEqual(proseContract.deliverables, ["/filesystem/electrical__lv_cable_sizing__blind/output/submission.zip"]);
+
   let sawBatchGuardNotice = false;
   let workerTurn = 0;
 
@@ -1504,15 +1508,15 @@ test("E2E 17: Single-Turn Batch Guard spills oversized parallel read_file burst 
     }
     workerTurn += 1;
     if (workerTurn === 1) {
-      // Simulate 5 parallel huge read_file calls (5 * 14,000 = 70,000 chars > 44,000 cap!)
+      // Simulate 6 parallel huge read_file calls (6 * 14,000 = 84,000 chars > 64,000 cap!)
       return sendSse(res, {
-        toolCalls: [1, 2, 3, 4, 5].map((n) => ({ name: "read_file", args: { path: `/app/doc_${n}.txt` } })),
+        toolCalls: [1, 2, 3, 4, 5, 6].map((n) => ({ name: "read_file", args: { path: `/app/doc_${n}.txt` } })),
       });
     }
     if (workerTurn === 2) {
       const toolMsgs = body.messages.filter((m) => m.role === "tool").map(msgText);
       const totalToolLen = toolMsgs.reduce((a, b) => a + b.length, 0);
-      sawBatchGuardNotice = toolMsgs.some((t) => t.includes("DSH Batch Guard")) && totalToolLen < 50_000;
+      sawBatchGuardNotice = toolMsgs.some((t) => t.includes("DSH Batch Guard")) && totalToolLen < 70_000;
       return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/out.txt", content: "BATCH_GUARD_OK" } }] });
     }
     return sendSse(res, { content: "Status: done\nDelivered /app/out.txt." });
@@ -1527,15 +1531,15 @@ test("E2E 17: Single-Turn Batch Guard spills oversized parallel read_file burst 
 
   try {
     const files = {};
-    for (let n = 1; n <= 5; n += 1) files[`/app/doc_${n}.txt`] = `DOC_${n}_START\n` + "Q".repeat(14_000) + `\nDOC_${n}_END`;
+    for (let n = 1; n <= 6; n += 1) files[`/app/doc_${n}.txt`] = `DOC_${n}_START\n` + "Q".repeat(14_000) + `\nDOC_${n}_END`;
     const { outcome, vfs, logs } = await runMockEvaluator({
       port: srv.port,
-      task: { instruction: "Read /app/doc_1..5.txt and write /app/out.txt", limits: { agent_timeout_sec: 21600 } },
+      task: { instruction: "Read /app/doc_1..6.txt and write /app/out.txt", limits: { agent_timeout_sec: 21600 } },
       files,
     });
     assert.equal(outcome.type, "done");
-    assert.equal(sawBatchGuardNotice, true, "Parallel read_file burst (>44k chars) must be trimmed/spilled by DSH Batch Guard");
-    assert.ok(logs.some((l) => l.includes("DSH Batch Guard trimmed 5/5")));
+    assert.equal(sawBatchGuardNotice, true, "Parallel read_file burst (>64k chars) must be trimmed/spilled by DSH Batch Guard");
+    assert.ok(logs.some((l) => l.includes("DSH Batch Guard trimmed 6/6")));
     assert.equal(vfs.get("/app/out.txt")?.toString("utf8"), "BATCH_GUARD_OK");
   } finally {
     srv.wss.close();
