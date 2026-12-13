@@ -48,8 +48,9 @@ import {
 const RESULT_CHARS = Number(process.env.TOOL_RESULT_CHARS || 24_000);
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MiB raw cap for view_image multimodal blocks
 const WRAP_UP_SEC = Number(process.env.WRAP_UP_SEC || 240);
-const COMPACT_AT_TOKENS = Number(process.env.COMPACT_AT_TOKENS || 135_000);
-const TIER3_AT_TOKENS = Number(process.env.TIER3_AT_TOKENS || 220_000);
+const COMPACT_AT_TOKENS = Number(process.env.COMPACT_AT_TOKENS || 50_000);
+const TIER3_AT_TOKENS = Number(process.env.TIER3_AT_TOKENS || 180_000);
+const BATCH_TOOL_OUTPUT_CAP = Number(process.env.BATCH_TOOL_OUTPUT_CAP || 44_000);
 const MAX_NUDGES = 3;
 const MIN_STAGE_SEC = 120;
 
@@ -372,16 +373,16 @@ async function runAgentStage({
     if (session.abort.signal.aborted) throw new Cancelled();
 
     // Proactive 4-tier context compaction with High-Retention Memory:
-    //   - Tier 1+2 (lossless spill + old script arg trimming) triggers at COMPACT_AT_TOKENS (135k), keeping last 14 messages intact.
-    //   - Destructive Tier 3 turn-folding triggers ONLY under extreme pressure (>= TIER3_AT_TOKENS = 220k) and NEVER during Stage 1 Architect!
+    //   - Tier 1+2 (lossless disk spill + old script arg trimming) triggers at COMPACT_AT_TOKENS (50k), keeping last 10 messages intact and preserving ALL turns.
+    //   - Destructive Tier 3 turn-folding triggers ONLY under extreme pressure (>= TIER3_AT_TOKENS = 180k) and NEVER during Stage 1 Architect!
     const estTokens = Math.max(estimateMessageTokens(messages), lastPromptTokens);
     const shouldCompact = estTokens >= COMPACT_AT_TOKENS
-      && (turns - lastCompactTurn >= 3 || estTokens >= Math.floor(COMPACT_AT_TOKENS * 1.35));
+      && (turns - lastCompactTurn >= 2 || estTokens >= Math.floor(COMPACT_AT_TOKENS * 1.25));
     if (shouldCompact) {
       const allowTier3 = phase !== "architect" && estTokens >= TIER3_AT_TOKENS;
       const c = await compactMessagesProgressiveAsync(messages, {
-        keepRecent: 14,
-        charBudget: Math.floor(COMPACT_AT_TOKENS * 2.6),
+        keepRecent: 10,
+        charBudget: Math.floor(COMPACT_AT_TOKENS * 2.5),
         hysteresisRatio: 0.72,
         allowTier3,
         spillFn,
@@ -441,9 +442,18 @@ async function runAgentStage({
       });
     } catch (err) {
       if (err instanceof ContextFullError) {
-        const c = await compactMessagesProgressiveAsync(messages, { forceHard: true, spillFn });
+        const allowT3 = phase !== "architect" && messages.length > 18;
+        const c = await compactMessagesProgressiveAsync(messages, {
+          forceHard: true,
+          allowTier3: allowT3,
+          keepRecent: 6,
+          charBudget: Math.floor(COMPACT_AT_TOKENS * 1.8),
+          spillFn,
+        });
         if (c.compacted) {
-          session.log(`[${phase}] context-full recovery tiers=[${c.tiersApplied.join(",")}] trimmed=${c.trimmedCount} spilled=${c.spilledFiles.length}`);
+          lastCompactTurn = turns;
+          lastPromptTokens = estimateMessageTokens(messages);
+          session.log(`[${phase}] context-full recovery tiers=[${c.tiersApplied.join(",")}] allowT3=${allowT3} trimmed=${c.trimmedCount} spilled=${c.spilledFiles.length} (${c.beforeChars}->${c.afterChars} chars)`);
           continue;
         }
       }
@@ -525,6 +535,7 @@ async function runAgentStage({
     messages.push(message);
 
     const attachedImages = [];
+    const batchResults = [];
     for (const call of message.tool_calls) {
       session.log(`[${phase}] tool ${call.function.name} ${String(call.function.arguments || "").slice(0, 180)}`);
       const result = await executeToolCall({
@@ -539,7 +550,7 @@ async function runAgentStage({
         round,
         toolFailCounts,
       });
-      messages.push({ role: "tool", tool_call_id: call.id, content: result.text });
+      batchResults.push({ call, result });
       if (result.image) attachedImages.push(result.image);
       if (!result.failed && (call.function.name === "write_file" || call.function.name === "edit_file")) {
         try {
@@ -551,6 +562,39 @@ async function runAgentStage({
           // ignore
         }
       }
+    }
+
+    // DSH Single-Turn Batch Tool-Output Guard:
+    // Prevents a single multi-tool burst (e.g. 10+ parallel read_file calls = 160KB+) from exploding context in one turn.
+    const batchTotalChars = batchResults.reduce((acc, item) => acc + String(item.result.text || "").length, 0);
+    if (batchResults.length > 1 && batchTotalChars > BATCH_TOOL_OUTPUT_CAP) {
+      const perItemCap = Math.max(3600, Math.floor(BATCH_TOOL_OUTPUT_CAP / batchResults.length));
+      let spilledBatch = 0;
+      for (let bi = 0; bi < batchResults.length; bi += 1) {
+        const { call, result } = batchResults[bi];
+        const raw = String(result.text || "");
+        if (raw.length > perItemCap) {
+          let cachePath = null;
+          if (spillFn) {
+            try {
+              cachePath = await spillFn(messages.length + bi, raw);
+            } catch {
+              cachePath = null;
+            }
+          }
+          const half = Math.max(1200, Math.floor(perItemCap / 2) - 120);
+          const hint = cachePath ? ` -> full output spilled to ${cachePath}` : "";
+          result.text = `${raw.slice(0, half)}\n[... DSH Batch Guard: trimmed ${raw.length - half * 2} chars from parallel ${call.function.name} burst${hint}; query specific tables/lines with Python instead of bulk-dumping files ...]\n${raw.slice(-half)}`;
+          spilledBatch += 1;
+        }
+      }
+      if (spilledBatch > 0) {
+        session.log(`[${phase}] DSH Batch Guard trimmed ${spilledBatch}/${batchResults.length} parallel tool outputs (${batchTotalChars} chars -> <=${BATCH_TOOL_OUTPUT_CAP})`);
+      }
+    }
+
+    for (const { call, result } of batchResults) {
+      messages.push({ role: "tool", tool_call_id: call.id, content: result.text });
     }
 
     const totalLeft = session.secondsLeft();

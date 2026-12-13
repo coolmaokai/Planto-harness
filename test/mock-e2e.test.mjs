@@ -1489,3 +1489,56 @@ test("E2E 16: Missing-deliverable rework injects Direct-Build Mode & Rework Upda
     await mockLlm.close();
   }
 });
+
+test("E2E 17: Single-Turn Batch Guard spills oversized parallel read_file burst (>44k chars) without context explosion", async () => {
+  let sawBatchGuardNotice = false;
+  let workerTurn = 0;
+
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, { content: "1. Deliverables: /app/out.txt" });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      return sendSse(res, { content: "VERDICT: PASS" });
+    }
+    workerTurn += 1;
+    if (workerTurn === 1) {
+      // Simulate 5 parallel huge read_file calls (5 * 14,000 = 70,000 chars > 44,000 cap!)
+      return sendSse(res, {
+        toolCalls: [1, 2, 3, 4, 5].map((n) => ({ name: "read_file", args: { path: `/app/doc_${n}.txt` } })),
+      });
+    }
+    if (workerTurn === 2) {
+      const toolMsgs = body.messages.filter((m) => m.role === "tool").map(msgText);
+      const totalToolLen = toolMsgs.reduce((a, b) => a + b.length, 0);
+      sawBatchGuardNotice = toolMsgs.some((t) => t.includes("DSH Batch Guard")) && totalToolLen < 50_000;
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/out.txt", content: "BATCH_GUARD_OK" } }] });
+    }
+    return sendSse(res, { content: "Status: done\nDelivered /app/out.txt." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "claude-opus-5-5", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 1 },
+  });
+
+  try {
+    const files = {};
+    for (let n = 1; n <= 5; n += 1) files[`/app/doc_${n}.txt`] = `DOC_${n}_START\n` + "Q".repeat(14_000) + `\nDOC_${n}_END`;
+    const { outcome, vfs, logs } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Read /app/doc_1..5.txt and write /app/out.txt", limits: { agent_timeout_sec: 21600 } },
+      files,
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(sawBatchGuardNotice, true, "Parallel read_file burst (>44k chars) must be trimmed/spilled by DSH Batch Guard");
+    assert.ok(logs.some((l) => l.includes("DSH Batch Guard trimmed 5/5")));
+    assert.equal(vfs.get("/app/out.txt")?.toString("utf8"), "BATCH_GUARD_OK");
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
