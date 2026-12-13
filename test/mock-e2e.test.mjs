@@ -1391,3 +1391,101 @@ test("E2E 15: Smart Multi-Specialist DAG Guard collapses artificial /tmp/ interm
     await mockLlm.close();
   }
 });
+
+test("Unit: High-Retention compaction (allowTier3=false) preserves all turns & recent outputs while trimming Tier 1+2", async () => {
+  const mkMsgs = () => [
+    { role: "system", content: "sys" },
+    { role: "user", content: "task spec" },
+    ...Array.from({ length: 12 }, (_, i) => ([
+      { role: "assistant", content: `Step ${i}: ` + "A".repeat(1200), tool_calls: [{ id: `t${i}`, type: "function", function: { name: "bash", arguments: `{"command":"echo ${i}"}` } }] },
+      { role: "tool", tool_call_id: `t${i}`, content: `OUTPUT_${i}_` + "Z".repeat(5000) },
+    ])).flat(),
+  ];
+
+  // With allowTier3=false: Tier 1+2 trim old messages, NO Tier-3 fold, and recent messages stay intact (no Tier-4 truncation)!
+  const m1 = mkMsgs();
+  const r1 = await compactMessagesProgressiveAsync(m1, { keepRecent: 6, charBudget: 25_000, hysteresisRatio: 0.72, allowTier3: false });
+  assert.equal(r1.compacted, true);
+  assert.equal(r1.tiersApplied.includes(3), false, "allowTier3=false must NEVER fold turns via Tier 3");
+  assert.equal(r1.tiersApplied.includes(4), false, "allowTier3=false must NOT chop recent tool results via Tier 4");
+  assert.equal(m1.length, 26, "message count must be preserved when Tier 3 is disabled");
+  assert.ok(m1.at(-1).content.length > 5000, "most recent tool output must remain 100% intact");
+
+  // With allowTier3=true under high pressure: Tier 3 folds early turns cleanly while still protecting last 4 messages from Tier 4!
+  const m2 = mkMsgs();
+  const r2 = await compactMessagesProgressiveAsync(m2, { keepRecent: 6, charBudget: 18_000, hysteresisRatio: 0.65, allowTier3: true });
+  assert.equal(r2.tiersApplied.includes(3), true, "allowTier3=true should fold early turns under extreme pressure");
+  assert.ok(m2.at(-1).content.length > 5000, "most recent tool output must stay intact when !forceHard");
+});
+
+test("E2E 16: Missing-deliverable rework injects Direct-Build Mode & Rework Update Checkpoint catches stale deliverables", async () => {
+  let sawDirectBuildBanner = false;
+  let workerPass = 0;
+
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, {
+        content: `1. Deliverables: /app/out/memo.docx\n\`\`\`json\n{"deliverables": ["/app/out/memo.docx"]}\n\`\`\``,
+      });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      return sendSse(res, { content: "Checks Executed:\n- Verified /app/out/memo.docx.\nVERDICT: PASS" });
+    }
+    const allUserText = body.messages.filter((m) => m.role === "user").map(msgText).join("\n");
+    if (allUserText.includes("[DSH DIRECT BUILD MODE")) {
+      sawDirectBuildBanner = true;
+      const alreadyWrote = body.messages.some((m) => m.role === "tool" && msgText(m).includes("wrote "));
+      if (!alreadyWrote) {
+        return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/out/memo.docx", content: "VALID_DOCX_REBUILT" } }] });
+      }
+      return sendSse(res, { content: "Status: done\nRebuilt /app/out/memo.docx via Direct-Build Mode." });
+    }
+    workerPass += 1;
+    // Initial worker fails to write deliverable -> triggers Fast-Reject + Direct-Build Mode rework!
+    return sendSse(res, { content: "Status: partial\nFinished reading docs but did not write file yet." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "claude-opus-5-5", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 2 },
+  });
+
+  try {
+    let auditRound = 0;
+    const { outcome, vfs, logs } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Write /app/out/memo.docx", limits: { agent_timeout_sec: 21600 } },
+      onExec: (cmd, memFs) => {
+        if (cmd.includes("__DSH_AUDIT_EOF__")) {
+          auditRound += 1;
+          const exists = memFs.has("/app/out/memo.docx");
+          return {
+            exit_code: 0,
+            output: JSON.stringify({
+              workdir: "/app",
+              audited: exists
+                ? [{ path: "/app/out/memo.docx", exists: true, kind: "file", size_bytes: 18, issues: [] }]
+                : [{ path: "/app/out/memo.docx", exists: false, kind: "missing", size_bytes: 0, issues: ["File does not exist"] }],
+              hard_failures: exists ? [] : ["/app/out/memo.docx: File does not exist"],
+            }),
+            truncated: false,
+            timed_out: false,
+          };
+        }
+        return { exit_code: 0, output: "", truncated: false, timed_out: false };
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(workerPass, 1);
+    assert.equal(sawDirectBuildBanner, true, "Missing-deliverable rework must inject [DSH DIRECT BUILD MODE]");
+    assert.equal(auditRound, 2);
+    assert.equal(vfs.get("/app/out/memo.docx")?.toString("utf8"), "VALID_DOCX_REBUILT");
+    assert.ok(logs.some((l) => l.includes("directBuild=true")));
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});

@@ -48,7 +48,8 @@ import {
 const RESULT_CHARS = Number(process.env.TOOL_RESULT_CHARS || 24_000);
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MiB raw cap for view_image multimodal blocks
 const WRAP_UP_SEC = Number(process.env.WRAP_UP_SEC || 240);
-const COMPACT_AT_TOKENS = Number(process.env.COMPACT_AT_TOKENS || 65_000);
+const COMPACT_AT_TOKENS = Number(process.env.COMPACT_AT_TOKENS || 135_000);
+const TIER3_AT_TOKENS = Number(process.env.TIER3_AT_TOKENS || 220_000);
 const MAX_NUDGES = 3;
 const MIN_STAGE_SEC = 120;
 
@@ -347,26 +348,48 @@ async function runAgentStage({
   let lastCompactTurn = -10;
 
   const spillFn = dsh ? (idx, content) => dsh.spillToolOutput(idx, content) : null;
+  const workspaceTargets = (targetDeliverables || []).filter((p) => p && !String(p).startsWith("/tmp/"));
+  const isReworkPhase = !readOnly && phase.includes("rework");
+  let stageWorkspaceWrites = 0;
+
+  // Snapshot deliverable mtime/size before rework starts so checkpoint detects whether rework actually UPDATED existing files on disk!
+  async function probeDeliverableSignature() {
+    if (!workspaceTargets.length) return "";
+    try {
+      const cmd = workspaceTargets
+        .map((p) => `if [ -s ${JSON.stringify(p)} ]; then stat -c '%n:%s:%Y' ${JSON.stringify(p)} 2>/dev/null || echo "${p}:EXISTS"; fi`)
+        .join("; ");
+      const probe = await session.exec(cmd, 10);
+      return String(probe.output || "").trim();
+    } catch {
+      return "";
+    }
+  }
+  const reworkBaselineSig = isReworkPhase ? await probeDeliverableSignature() : "";
 
   while (turns < maxTurns) {
     turns += 1;
     if (session.abort.signal.aborted) throw new Cancelled();
 
-    // Proactive 4-tier context compaction with hysteresis & 2-turn cooldown to preserve KV prompt cache hits and eliminate thrashing
+    // Proactive 4-tier context compaction with High-Retention Memory:
+    //   - Tier 1+2 (lossless spill + old script arg trimming) triggers at COMPACT_AT_TOKENS (135k), keeping last 14 messages intact.
+    //   - Destructive Tier 3 turn-folding triggers ONLY under extreme pressure (>= TIER3_AT_TOKENS = 220k) and NEVER during Stage 1 Architect!
     const estTokens = Math.max(estimateMessageTokens(messages), lastPromptTokens);
     const shouldCompact = estTokens >= COMPACT_AT_TOKENS
       && (turns - lastCompactTurn >= 3 || estTokens >= Math.floor(COMPACT_AT_TOKENS * 1.35));
     if (shouldCompact) {
+      const allowTier3 = phase !== "architect" && estTokens >= TIER3_AT_TOKENS;
       const c = await compactMessagesProgressiveAsync(messages, {
-        keepRecent: 8,
-        charBudget: Math.floor(COMPACT_AT_TOKENS * 2.4),
-        hysteresisRatio: 0.65,
+        keepRecent: 14,
+        charBudget: Math.floor(COMPACT_AT_TOKENS * 2.6),
+        hysteresisRatio: 0.72,
+        allowTier3,
         spillFn,
       });
       if (c.compacted) {
         lastCompactTurn = turns;
         session.log(
-          `[${phase}] proactive 4-tier compaction tiers=[${c.tiersApplied.join(",")}] trimmed=${c.trimmedCount} spilled=${c.spilledFiles.length} (${c.beforeChars}->${c.afterChars} chars, est=${estTokens})`,
+          `[${phase}] proactive compaction tiers=[${c.tiersApplied.join(",")}] allowT3=${allowTier3} trimmed=${c.trimmedCount} spilled=${c.spilledFiles.length} (${c.beforeChars}->${c.afterChars} chars, est=${estTokens})`,
         );
         lastPromptTokens = Math.min(lastPromptTokens, estimateMessageTokens(messages));
       }
@@ -518,6 +541,16 @@ async function runAgentStage({
       });
       messages.push({ role: "tool", tool_call_id: call.id, content: result.text });
       if (result.image) attachedImages.push(result.image);
+      if (!result.failed && (call.function.name === "write_file" || call.function.name === "edit_file")) {
+        try {
+          const parsedArgs = JSON.parse(call.function.arguments || "{}");
+          if (parsedArgs?.path && !String(parsedArgs.path).startsWith("/tmp/")) {
+            stageWorkspaceWrites += 1;
+          }
+        } catch {
+          // ignore
+        }
+      }
     }
 
     const totalLeft = session.secondsLeft();
@@ -525,10 +558,11 @@ async function runAgentStage({
       messages.at(-1).content += `\n[Task time remaining: ${Math.max(0, Math.floor(totalLeft / 60))} min]`;
     }
 
-    // DSH True-Disk Deliverable Checkpoint Gate:
-    // Checks actual disk existence of required deliverables (never fooled by /tmp/*.py scripts!) at Turn 16 & Turn 28 (or Rework Turn 8).
-    const isWritePhase = !readOnly && (phase.includes("worker") || phase.includes("rework"));
-    const checkpointTurn = phase.includes("rework") ? 8 : 16;
+    // DSH True-Disk Deliverable & Rework-Update Checkpoint Gate:
+    //   - Initial worker (or rework with missing deliverables): checks actual disk existence of workspace deliverables.
+    //   - Rework with pre-existing deliverables: checks whether rework actually UPDATED the target deliverables on disk!
+    const isWritePhase = !readOnly && (phase.includes("worker") || isReworkPhase);
+    const checkpointTurn = isReworkPhase && !reworkBaselineSig ? 8 : 16;
     if (
       isWritePhase
       && checkpointNudges < 2
@@ -536,24 +570,26 @@ async function runAgentStage({
       && (turns === checkpointTurn || turns === checkpointTurn + 12)
       && messages.at(-1)?.role === "tool"
     ) {
-      let deliverableExistsOnDisk = [...session.touchedFiles].some((p) => !String(p).startsWith("/tmp/"));
-      const workspaceTargets = (targetDeliverables || []).filter((p) => p && !String(p).startsWith("/tmp/"));
-      if (!deliverableExistsOnDisk && workspaceTargets.length > 0) {
-        try {
-          const checkCmd = workspaceTargets.map((p) => `test -s ${JSON.stringify(p)}`).join(" || ");
-          const probe = await session.exec(`(${checkCmd}) && echo DSH_DELIV_OK || echo DSH_DELIV_MISSING`, 10);
-          if (String(probe.output || "").includes("DSH_DELIV_OK")) {
-            deliverableExistsOnDisk = true;
-          }
-        } catch {
-          // ignore probe error
+      const targetHint = workspaceTargets.length ? ` (${workspaceTargets.join(", ")})` : "";
+      if (isReworkPhase && reworkBaselineSig) {
+        const curSig = stageWorkspaceWrites > 0 ? "UPDATED_BY_TOOL" : await probeDeliverableSignature();
+        if (curSig === reworkBaselineSig) {
+          checkpointNudges += 1;
+          messages.at(-1).content += `\n\n[DSH REWORK UPDATE CHECKPOINT ${checkpointNudges}/2 - Turn ${turns}] NONE of your target workspace deliverables have been UPDATED on disk yet during this rework round${targetHint}! Stop open-ended investigation right now, apply the PMD fixes in your builder script, and regenerate the updated deliverables on disk within the next 3 turns.`;
+          session.log(`[${phase}] injected DSH Rework Update Checkpoint ${checkpointNudges}/2 at turn ${turns}`);
         }
-      }
-      if (!deliverableExistsOnDisk) {
-        checkpointNudges += 1;
-        const targetHint = workspaceTargets.length ? ` (${workspaceTargets.join(", ")})` : "";
-        messages.at(-1).content += `\n\n[DSH DELIVERABLE CHECKPOINT ${checkpointNudges}/2 - Turn ${turns}] NONE of your final workspace deliverables exist on disk yet${targetHint}! STOP extra source reading right now and immediately write a complete, compliant G=1 v1 deliverable to disk within the next 3 turns (using write_file for Python builder scripts in /tmp/*.py, then running them via bash). Optimize O' only AFTER v1 is safely saved on disk.`;
-        session.log(`[${phase}] injected DSH True-Disk Deliverable Checkpoint ${checkpointNudges}/2 at turn ${turns}`);
+      } else {
+        let deliverableExistsOnDisk = stageWorkspaceWrites > 0
+          || [...session.touchedFiles].some((p) => !String(p).startsWith("/tmp/"));
+        if (!deliverableExistsOnDisk && workspaceTargets.length > 0) {
+          const curSig = await probeDeliverableSignature();
+          if (curSig) deliverableExistsOnDisk = true;
+        }
+        if (!deliverableExistsOnDisk) {
+          checkpointNudges += 1;
+          messages.at(-1).content += `\n\n[DSH DELIVERABLE CHECKPOINT ${checkpointNudges}/2 - Turn ${turns}] NONE of your final workspace deliverables exist on disk yet${targetHint}! STOP extra source reading right now and immediately write a complete, compliant G=1 v1 deliverable to disk within the next 3 turns (using write_file for Python builder scripts in /tmp/*.py, then running them via bash). Optimize O' only AFTER v1 is safely saved on disk.`;
+          session.log(`[${phase}] injected DSH True-Disk Deliverable Checkpoint ${checkpointNudges}/2 at turn ${turns}`);
+        }
       }
     }
 
@@ -868,8 +904,13 @@ async function executeSpecialistNode({
     // DSH Three-Segment Fresh Handoff when prior worker context is heavy or stalled
     const needFreshHandoff =
       workerRes.endedOnEmptyNudge
-      || workerRes.lastPromptTokens >= 85_000
-      || workerMessages.length >= 30;
+      || workerRes.lastPromptTokens >= 150_000
+      || workerMessages.length >= 60;
+
+    const missingAllDeliverables = machineAudit.ran && machineAudit.existingFiles.length === 0;
+    const directBuildBanner = missingAllDeliverables
+      ? `\n\n[DSH DIRECT BUILD MODE — CRITICAL] ZERO target workspace deliverables exist on disk yet (${nodeDeliverables.join(", ") || "check Frozen Contract"})! DO NOT re-read raw source documents one by one. Your extracted files and solver scripts are ALREADY on disk in /tmp/! Within the next 3 turns, write a clean Python builder script via \`write_file\` into /tmp/build_deliverables.py and execute it via \`bash\` to generate EVERY required workspace deliverable on disk, then verify it.`
+      : "";
 
     const escalationNote = escalatedNow
       ? `\n\n[DSH Autonomous Escalation] Reasoning effort has been escalated to \`${currentEffort}\`. Carefully re-derive governing physics/code equations from scratch and eliminate every remaining defect.`
@@ -877,7 +918,7 @@ async function executeSpecialistNode({
 
     if (needFreshHandoff) {
       session.log(
-        `[DSH] Dispatching fresh-handoff rework (${spec.id}) round ${round} (prior msgs=${workerMessages.length}, tokens=${workerRes.lastPromptTokens}, empty=${workerRes.endedOnEmptyNudge})`,
+        `[DSH] Dispatching fresh-handoff rework (${spec.id}) round ${round} (prior msgs=${workerMessages.length}, tokens=${workerRes.lastPromptTokens}, empty=${workerRes.endedOnEmptyNudge}, directBuild=${missingAllDeliverables})`,
       );
       const freshAnchor = dsh.buildLedgerContextAnchor({
         currentGoal: session.instruction.slice(0, 300),
@@ -904,19 +945,19 @@ async function executeSpecialistNode({
             `## Independent PMD Blind Audit Rejected Delivery (Round ${round}/${dynamicMaxRework})`,
             "Reuse valid analysis/solver scripts already saved in /tmp or workspace instead of starting from scratch, fix EVERY defect below (starting with missing deliverables & [HARD CONSTRAINT] items), verify the final deliverables on disk, and reply with an updated summary.",
             "",
-            verdict.gaps + escalationNote,
+            verdict.gaps + directBuildBanner + escalationNote,
           ].join("\n"),
         },
       ];
     } else {
-      session.log(`[DSH] Dispatching targeted rework (${spec.id}) round ${round} to ${spec.name}`);
+      session.log(`[DSH] Dispatching targeted rework (${spec.id}) round ${round} to ${spec.name} (directBuild=${missingAllDeliverables})`);
       workerMessages.push({
         role: "user",
         content: [
           `## Independent PMD Blind Audit Rejected Delivery (Round ${round}/${dynamicMaxRework})`,
           "Fix every defect listed below, starting with [HARD CONSTRAINT] and [FORMAT/MISSING] items, then re-verify your updated deliverables before replying with an updated delivery summary.",
           "",
-          verdict.gaps + escalationNote,
+          verdict.gaps + directBuildBanner + escalationNote,
         ].join("\n"),
       });
     }
@@ -931,7 +972,7 @@ async function executeSpecialistNode({
       readOnly: false,
       stageDeadlineMs: computeStageDeadline(session, "rework"),
       updateSessionSummary: isTerminalNode,
-      maxTurns: 40,
+      maxTurns: 45,
       agentId: spec.id,
       agentName: spec.name,
       agentRole: "employee",

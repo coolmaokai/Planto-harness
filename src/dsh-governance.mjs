@@ -584,10 +584,12 @@ export async function compactMessagesProgressiveAsync(messages, opts = {}) {
     }
   }
 
-  // ---- Tier 4: Final overflow collapse guard on oversized recent tool results (>2400 chars) ----
-  if (forceHard || totalMessageChars(messages) > charBudget) {
+  // ---- Tier 4: Final overflow collapse guard on oversized tool results (>2400 chars) ----
+  // Only triggers under forceHard (ContextFullError) or extreme pressure (allowTier3); when !forceHard, protects the last 4 messages so fresh outputs remain intact.
+  if ((forceHard || allowTier3) && (forceHard || totalMessageChars(messages) > charBudget)) {
     let t4Changed = false;
-    for (let i = 2; i < messages.length && (forceHard || totalMessageChars(messages) > charBudget); i += 1) {
+    const t4End = forceHard ? messages.length : Math.max(2, messages.length - 4);
+    for (let i = 2; i < t4End && (forceHard || totalMessageChars(messages) > charBudget); i += 1) {
       const m = messages[i];
       if (m?.role === "tool" && typeof m.content === "string" && m.content.length > 2400) {
         const cachePath = await maybeSpill(i, m.content);
