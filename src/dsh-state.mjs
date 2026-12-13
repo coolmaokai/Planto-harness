@@ -1068,7 +1068,12 @@ __DSH_RESTORE_EOF__`;
     cur.heartbeatAt = now;
     cur.expiresAt = now + span;
     this.leases.updatedAt = now;
-    await this._writeInternal(DSH_LEASES_PATH, JSON.stringify(this.leases, null, 2), false);
+    // Throttle redundant RPC disk writes when lease TTL is long (e.g., 15 min) while always persisting immediately for short test TTLs.
+    const persistIntervalMs = Math.min(180_000, Math.floor(span * 0.4));
+    if (!cur._persistedAt || now - cur._persistedAt >= persistIntervalMs) {
+      cur._persistedAt = now;
+      await this._writeInternal(DSH_LEASES_PATH, JSON.stringify(this.leases, null, 2), false);
+    }
     return { renewed: true, lease: cur };
   }
 

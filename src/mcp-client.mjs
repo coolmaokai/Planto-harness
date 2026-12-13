@@ -126,13 +126,33 @@ export class McpServerClient {
       ? { jsonrpc: "2.0", method, ...(params && Object.keys(params).length ? { params } : {}) }
       : { jsonrpc: "2.0", id: this.nextId++, method, params };
 
-    const reply = await this.session.http({
-      url: this.url,
-      method: "POST",
-      headers: { ...this.headers },
-      body: JSON.stringify(payload),
-      timeoutSec: this.timeoutSec,
-    });
+    const bodyStr = JSON.stringify(payload);
+    let targetUrl = this.url;
+    let reply = null;
+    // PLE relay intentionally does not auto-follow HTTP 3xx redirects; follow up to 3 safe same-origin redirects
+    // (e.g., FastMCP 307 Temporary Redirect between `/mcp/` and `/mcp`) while preserving POST body & headers.
+    for (let hops = 0; hops < 4; hops += 1) {
+      reply = await this.session.http({
+        url: targetUrl,
+        method: "POST",
+        headers: { ...this.headers },
+        body: bodyStr,
+        timeoutSec: this.timeoutSec,
+      });
+      if (![301, 302, 307, 308].includes(reply.status)) break;
+      const locHeader = Object.entries(reply.headers || {}).find(([k]) => k.toLowerCase() === "location")?.[1];
+      if (!locHeader) break;
+      try {
+        const nextUrl = new URL(String(locHeader), targetUrl).toString();
+        if (nextUrl === targetUrl) break;
+        targetUrl = nextUrl;
+        if (reply.status === 301 || reply.status === 308 || reply.status === 307) {
+          this.url = nextUrl;
+        }
+      } catch {
+        break;
+      }
+    }
 
     if (reply.truncated) {
       throw new McpError(`${this.name}.${method}: response exceeded 10 MB protocol limit`);

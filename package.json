@@ -1,6 +1,6 @@
 {
   "name": "planto",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "DSH Office PMD Hard-Governance headless agent harness for Physical-Engineering's Last Exam (PLE)",
   "private": true,
   "type": "module",

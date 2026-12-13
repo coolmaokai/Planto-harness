@@ -339,6 +339,67 @@ def check_ifc(path):
             info["products"] = len(products)
             if info["entities"] < 5 or info["products"] == 0:
                 issues.append(f"IFC model invalid or empty (entities={info['entities']}, IfcProduct={info['products']})")
+            elif info["products"] <= 1500:
+                # Zero-token C++ BVH 3D solid-collision audit via ifcopenshell.geom.tree (catches ALL solid overlaps including same-service T-junctions)
+                try:
+                    import ifcopenshell.geom
+                    settings = ifcopenshell.geom.settings()
+                    settings.set(settings.USE_WORLD_COORDS, True)
+                    tree = ifcopenshell.geom.tree()
+                    it = ifcopenshell.geom.iterator(settings, model)
+                    geom_prods = []
+                    if it.initialize():
+                        while True:
+                            sh = it.get()
+                            tree.add_element(sh)
+                            geom_prods.append(model.by_id(sh.id))
+                            if not it.next():
+                                break
+                    info["bvh_products_checked"] = len(geom_prods)
+                    if len(geom_prods) >= 2:
+                        raw_clashes = tree.clash_collision_many(geom_prods, geom_prods, allow_touching=False)
+                        seen_pairs = set()
+                        hard_pairs = []
+                        for c in raw_clashes:
+                            a = model.by_id(c.a.get_argument(0))
+                            b = model.by_id(c.b.get_argument(0))
+                            if not a or not b or a.id() == b.id():
+                                continue
+                            key = tuple(sorted((a.id(), b.id())))
+                            if key in seen_pairs:
+                                continue
+                            seen_pairs.add(key)
+                            hard_pairs.append(f"{a.Name or a.is_a()} ({a.is_a()}) x {b.Name or b.is_a()} ({b.is_a()})")
+                        info["bvh_hard_clashes"] = len(hard_pairs)
+                        if hard_pairs:
+                            info["bvh_hard_clash_sample"] = hard_pairs[:12]
+                            issues.append(
+                                f"IFC 3D BVH solid-collision audit found {len(hard_pairs)} hard mesh intersection(s) "
+                                f"(including same-service overlaps — trim T-junction branches cleanly to outer face or use non-overlapping fittings): "
+                                + "; ".join(hard_pairs[:8])
+                            )
+                        # Diagnostic warning for 0.000 mm flush contacts against walls (e.g., Wall x Slab/Equipment -> bvh:0)
+                        walls = [p for p in geom_prods if p.is_a("IfcWall")]
+                        non_walls = [p for p in geom_prods if not p.is_a("IfcWall") and not p.is_a("IfcOpeningElement")]
+                        if walls and non_walls:
+                            wall_touches = tree.clash_collision_many(walls, non_walls, allow_touching=True)
+                            w_seen = set()
+                            w_pairs = []
+                            for c in wall_touches:
+                                a = model.by_id(c.a.get_argument(0))
+                                b = model.by_id(c.b.get_argument(0))
+                                if not a or not b or a.id() == b.id():
+                                    continue
+                                key = tuple(sorted((a.id(), b.id())))
+                                if key in seen_pairs or key in w_seen:
+                                    continue
+                                w_seen.add(key)
+                                w_pairs.append(f"{a.Name or a.is_a()} x {b.Name or b.is_a()}")
+                            if w_pairs:
+                                info["bvh_wall_flush_touches"] = len(w_pairs)
+                                info["bvh_wall_flush_sample"] = w_pairs[:10]
+                except Exception as bvh_exc:
+                    info["bvh_note"] = f"BVH audit skipped: {bvh_exc}"
         except ImportError:
             info["note"] = "ifcopenshell not installed; header checked only"
     except Exception as exc:
@@ -910,6 +971,6 @@ export const PHYSICAL_ENGINEERING_CHECKLIST = `Universal Physical-Engineering Ha
 - **Mechanical / MEP / Fire**: Verify 3D geometric clearances and zero clashes (cable tray, busway, chilled-water piping, ductwork, structural steel, sprinkler heads, offset grids), flow/pressure-drop/heat-rejection sizing, life-cycle cost NPV discount assumptions, and simulation convergence/mesh/validation criteria.
 - **Requirement Traceability & Cross-Consistency**: Exhaustively enumerate EVERY governing code clause, addendum, revision note, BIM/IFC property, and specification criterion across ALL workspace files before designing (never drop a governing requirement). Before finishing, run a dedicated self-audit script re-opening every final deliverable on disk to assert exact numerical agreement between solver outputs, spreadsheets, registers, CAD/DXF labels, and memos.
 - **Minimax Dual-Interpretation Robustness**: Whenever a specification or dataset presents two plausible interpretations (e.g., gross vs. net section/weight, boundary sign convention, or nominal vs. conservative assumption), check in Python whether a low-cost design satisfies **BOTH** interpretations with \`G = 1\` simultaneously before settling on a brittle single-interpretation optimum.
-- **3D Spatial Clash & Clearance Proof**: For 3D CAD/BIM/IFC/MEP routing or site-layout models, always run a standalone Python 3D bounding-box / mesh clash & clearance verification script proving zero clashes and every clearance >= required minimum with buffer, plus multi-view orthogonal renders (plan + X/Y cross-sections).
+- **3D Spatial Clash, BVH Mesh Hygiene & Clearance Proof**: For 3D CAD/BIM/IFC/MEP routing or site-layout models, ALWAYS run a standalone Python 3D BVH mesh clash verifier (e.g., \`ifcopenshell.geom.tree().clash_collision_many(prods, prods, allow_touching=False)\` across **ALL** physical products — **NEVER skip same-service segment pairs**!) proving ZERO solid overlaps AND ZERO unintended \`0.000 mm\` flush horizontal wall touches (leave a nominal \`2–5 mm\` physical clearance between slabs/equipment and perimeter walls, and trim T-junction/branch segments cleanly to the outer face of the main run with a tiny gap well within joint tolerance so solids never interpenetrate!). Verify minimum clear-height / headroom rules on **EVERY** overhead element (including sprinklers/fixtures/containment, not just primary mains!) and verify stacked-run access/headroom clearances between **ALL** pairs of stacked overhead disciplines (not only one pair!), plus multi-view orthogonal renders (plan + X/Y cross-sections).
 - **Evidence Provenance Honesty & Non-Overclaiming**: NEVER fabricate or substitute a missing run ID, test record, setup input file, calibration certificate, or sign-off from a filename or unrelated file. When a governing SOP/procedure requires a record, identifier, or setup input that is genuinely ABSENT from the file server or MCP apps, explicitly document its exact absence and resulting compliance/closure limitation; NEVER claim a review/checklist item is closed when a prerequisite is missing. When stating a restriction or negative disposition, explicitly state BOTH (a) the complete scope of all prior/current/planned results covered by the restriction, AND (b) what existing certifications/baselines remain unaffected (plus what an inter-metric comparison leaves undetermined).
 - **Deliverable Craftsmanship & Visual Audit**: Prefer regular files (no symlinks), ensure Excel workbooks (including those packed inside .zip archives) have zero #REF!/#VALUE!/#NAME?/#DIV/0! errors and evaluated cached values, verify ZIP internal layout exactly matches specification, execute any submitted generator script end-to-end, never silently alter pre-existing read-only source files unless explicitly requested, and when producing PDFs/DXFs/plots render key pages to PNG and inspect them visually with \`view_image\`.`;

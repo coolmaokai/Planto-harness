@@ -24,7 +24,7 @@ import {
   resolveModelContextProfile,
   resolveSpecialistDag,
 } from "../src/dsh-governance.mjs";
-import { isMutatingMcpTool, isReadOnlyMcpTool } from "../src/mcp-client.mjs";
+import { McpServerClient, isMutatingMcpTool, isReadOnlyMcpTool } from "../src/mcp-client.mjs";
 import { mergeFinalSummary } from "../src/orchestrator.mjs";
 import {
   DSH_BLACKBOARD_PATH,
@@ -1827,4 +1827,62 @@ test("E2E 20: Machine Preflight reports PRE-EXISTING SOURCE FILE MUTATIONS & aut
     srv.wss.close();
     await mockLlm.close();
   }
+});
+
+test("v0.9.1 McpServerClient follows HTTP 307 Temporary Redirect (/mcp/ -> /mcp) cleanly", async () => {
+  const seenUrls = [];
+  const fakeSession = {
+    http: async ({ url, body }) => {
+      seenUrls.push(url);
+      if (url.endsWith("/mcp/")) {
+        return {
+          status: 307,
+          headers: { location: "http://127.0.0.1:8000/mcp" },
+          body: Buffer.from(""),
+          truncated: false,
+        };
+      }
+      const parsed = JSON.parse(body);
+      if (parsed.method === "initialize") {
+        return {
+          status: 200,
+          headers: { "mcp-session-id": "sess-307" },
+          body: Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { protocolVersion: "2025-06-18" } })),
+          truncated: false,
+        };
+      }
+      if (parsed.method === "notifications/initialized") {
+        return { status: 202, headers: {}, body: Buffer.from(""), truncated: false };
+      }
+      if (parsed.method === "tools/list") {
+        return {
+          status: 200,
+          headers: {},
+          body: Buffer.from(JSON.stringify({
+            jsonrpc: "2.0",
+            id: parsed.id,
+            result: { tools: [{ name: "list_mails", description: "List emails", inputSchema: { type: "object", properties: {} } }] },
+          })),
+          truncated: false,
+        };
+      }
+      return { status: 404, headers: {}, body: Buffer.from("unknown"), truncated: false };
+    },
+  };
+  const client = new McpServerClient(fakeSession, { name: "apps", url: "http://127.0.0.1:8000/mcp/" });
+  const tools = await client.connect();
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].name, "list_mails");
+  assert.equal(client.url, "http://127.0.0.1:8000/mcp", "307 redirect should update client URL so subsequent calls skip redirect");
+  assert.equal(seenUrls[0], "http://127.0.0.1:8000/mcp/");
+  assert.equal(seenUrls[1], "http://127.0.0.1:8000/mcp");
+  assert.equal(seenUrls.filter((u) => u.endsWith("/mcp/")).length, 1, "Only the first call should hit /mcp/ before updating URL");
+});
+
+test("v0.9.1 buildMachineAuditPython embeds zero-token IFC BVH solid-collision & wall flush-touch audit", () => {
+  const script = buildMachineAuditPython(["/app/output/model.ifc"], "/app", [], []);
+  assert.match(script, /ifcopenshell\.geom\.tree\(\)/);
+  assert.match(script, /clash_collision_many\(geom_prods, geom_prods, allow_touching=False\)/);
+  assert.match(script, /bvh_hard_clashes/);
+  assert.match(script, /bvh_wall_flush_touches/);
 });

@@ -86,7 +86,7 @@ export function buildWorkerSystemPrompt(workdir, mcpSection, minutes, specialist
     : "";
 
   const spatialRule = archetype?.isSpatial3D
-    ? "\n- **3D Spatial / Executable Code Mandate**: Write and run an independent 3D bounding-box/mesh clash & clearance verifier proving ZERO clashes and every clearance >= required minimum with safety buffer; if submitting a `.py` generator/solution script (e.g. `solution.py`), execute it end-to-end and verify its exact output!"
+    ? "\n- **3D Spatial / BIM Mesh Hygiene & Executable Code Mandate**: Write and run an independent 3D BVH mesh clash & clearance verifier (using `ifcopenshell.geom.tree().clash_collision_many(..., allow_touching=False)` when IFC is involved) across **ALL** physical products (**NEVER exclude same-service segment pairs!**). Trim T-junction/branch solids cleanly to the outer face of the main run (leaving a small gap well inside joint/connectivity tolerance so solids NEVER overlap), leave nominal `2–5 mm` clearance between independent slabs/equipment and perimeter walls to avoid `0.000 mm` closed-interval `bvh:0` flush-touch clashes, verify overhead clear height on ALL overhead elements (including fixtures/sprinklers), verify stacked-run access headroom between ALL pairs of stacked services, and execute any submitted `.py` generator script end-to-end!"
     : "";
 
   const rubricRule = archetype?.isRubricOrMemo
@@ -119,7 +119,7 @@ When finished, reply WITHOUT calling a tool: start with \`Status: done\` (or \`S
 
 export function buildPmdVerifierSystemPrompt(workdir, mcpSection, hasVisualAssets = false, archetype = null) {
   const visualGate = hasVisualAssets
-    ? "\n  4. **Gate 4 — Visual, 3D Geometry & Artifact Audit**: Inspect rendered pages/views of delivered PDFs, DXFs, 3D models/IFC, or plots by rendering to `/tmp/pmd_view_*.png` and calling `view_image` (plus programmatic bbox/overlap/3D-clash checks!). If a `.py` solution script is delivered, independently execute it in a clean test check to prove it runs cleanly and meets all geometric clearances."
+    ? "\n  4. **Gate 4 — Visual, 3D BVH Mesh Clash & Artifact Audit**: Inspect rendered pages/views of delivered PDFs, DXFs, 3D models/IFC, or plots by rendering to `/tmp/pmd_view_*.png` and calling `view_image`. For ANY 3D/IFC/BIM model, run a clean-room `ifcopenshell.geom.tree` BVH clash check across **ALL** physical products (including same-service T-junctions AND `0.000 mm` wall flush touches — inspect `bvh_hard_clashes` and `bvh_wall_flush_touches` in Machine Preflight!), AND independently verify overhead clear height on ALL overhead elements (including fixtures/sprinklers) plus stacked-run vertical access clearances between ALL pairs of stacked services! If a `.py` solution script is delivered, independently execute it in a clean test check to prove it runs cleanly and meets all geometric clearances."
     : "\n  4. **Gate 4 — Artifact & Rubric Coverage**: Verify every required section, table, calculation step, executable script, citation, or MCP state mutation requested by the task is genuinely present and substantiated.";
 
   const mcpGateNote = archetype?.hasMcp
