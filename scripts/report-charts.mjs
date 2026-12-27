@@ -137,15 +137,32 @@ export function analyzeResults(resultsJson, devSetMap = new Map(), pricing = { i
   };
 }
 
-/** Generate clean, self-contained Score-vs-Cost SVG scatter chart. */
+/** Render a grader-specific SVG marker shape centered at (cx, cy). */
+function renderGraderMarker(grading, cx, cy, r, fill, stroke) {
+  const x = cx.toFixed(1);
+  const y = cy.toFixed(1);
+  if (grading === "checks-judge") {
+    const d = (r + 1.2).toFixed(1);
+    const pts = `${x},${(cy - r - 1.2).toFixed(1)} ${(cx + r + 1.2).toFixed(1)},${y} ${x},${(cy + r + 1.2).toFixed(1)} ${(cx - r - 1.2).toFixed(1)},${y}`;
+    return `<polygon points="${pts}" fill="${fill}" fill-opacity="0.9" stroke="${stroke}" stroke-width="1.5"/>`;
+  }
+  if (grading === "rubric") {
+    const side = (r * 1.75).toFixed(1);
+    const half = r * 0.875;
+    return `<rect x="${(cx - half).toFixed(1)}" y="${(cy - half).toFixed(1)}" width="${side}" height="${side}" rx="1.8" fill="${fill}" fill-opacity="0.9" stroke="${stroke}" stroke-width="1.5"/>`;
+  }
+  return `<circle cx="${x}" cy="${y}" r="${r.toFixed(1)}" fill="${fill}" fill-opacity="0.9" stroke="${stroke}" stroke-width="1.5"/>`;
+}
+
+/** Generate clean, self-contained Score-vs-Cost SVG scatter chart with collision-free labels. */
 export function renderScoreVsCostSvg(analysis) {
-  const W = 960;
-  const H = 560;
-  const pad = { top: 82, right: 210, bottom: 72, left: 76 };
+  const W = 1040;
+  const H = 600;
+  const pad = { top: 88, right: 248, bottom: 72, left: 74 };
   const plotW = W - pad.left - pad.right;
   const plotH = H - pad.top - pad.bottom;
 
-  const maxCost = Math.max(1, ...analysis.rows.map((r) => r.costUsd)) * 1.12;
+  const maxCost = Math.max(1, ...analysis.rows.map((r) => r.costUsd)) * 1.14;
   const xOf = (c) => pad.left + (c / maxCost) * plotW;
   const yOf = (s) => pad.top + (1 - Math.max(0, Math.min(1, s))) * plotH;
 
@@ -154,69 +171,199 @@ export function renderScoreVsCostSvg(analysis) {
     const s = i * 0.2;
     const y = yOf(s);
     gridLines.push(`<line x1="${pad.left}" y1="${y.toFixed(1)}" x2="${pad.left + plotW}" y2="${y.toFixed(1)}" stroke="#e2e8f0" stroke-width="1"/>`);
-    gridLines.push(`<text x="${pad.left - 12}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="12" fill="#475569">${(s * 100).toFixed(0)}%</text>`);
+    gridLines.push(`<text x="${pad.left - 12}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11.5" fill="#475569">${(s * 100).toFixed(0)}%</text>`);
   }
   for (let i = 0; i <= 5; i += 1) {
     const c = (maxCost * i) / 5;
     const x = xOf(c);
     gridLines.push(`<line x1="${x.toFixed(1)}" y1="${pad.top}" x2="${x.toFixed(1)}" y2="${pad.top + plotH}" stroke="#f1f5f9" stroke-width="1"/>`);
-    gridLines.push(`<text x="${x.toFixed(1)}" y="${pad.top + plotH + 22}" text-anchor="middle" font-size="12" fill="#475569">$${c.toFixed(2)}</text>`);
+    gridLines.push(`<text x="${x.toFixed(1)}" y="${pad.top + plotH + 22}" text-anchor="middle" font-size="11.5" fill="#475569">$${c.toFixed(2)}</text>`);
   }
 
   const meanY = yOf(analysis.summary.meanScore);
   const capY = yOf(0.4);
+  const strongY = yOf(0.7);
 
-  const dots = analysis.rows.map((r) => {
-    const cx = xOf(r.costUsd).toFixed(1);
-    const cy = yOf(r.score).toFixed(1);
-    const color = DOMAIN_COLORS[r.domain] || DOMAIN_COLORS.Unknown;
-    const radius = r.grading === "checks" ? 7 : r.grading === "checks-judge" ? 6.5 : 6;
-    const stroke = r.measured ? "#ffffff" : "#0f172a";
-    const label = r.score <= 0.4 || r.costUsd >= maxCost * 0.65
-      ? `<text x="${(Number(cx) + 9).toFixed(1)}" y="${(Number(cy) + 4).toFixed(1)}" font-size="10" fill="#334155">${escXml(r.id.slice(0, 22))}</text>`
+  // Select informative points to annotate: top Pareto performers, highest-cost runs, and <=40% hard-capped items
+  const rowsWithPos = analysis.rows.map((r) => ({
+    ...r,
+    px: xOf(r.costUsd),
+    py: yOf(r.score),
+  }));
+  const maxRowsToLabel = rowsWithPos.length <= 10 ? rowsWithPos.length : 14;
+  const priorityScore = (r) => {
+    if (r.score >= 0.95) return 100 - r.costUsd * 0.5;
+    if (r.score <= 0.405) return 80 + (r.costUsd > maxCost * 0.45 ? 10 : 0) - r.score * 20;
+    if (r.costUsd >= maxCost * 0.62) return 70;
+    if (r.score >= 0.8 && r.costUsd <= maxCost * 0.35) return 65;
+    return 0;
+  };
+  const labelTargets = [...rowsWithPos]
+    .filter((r) => priorityScore(r) > 0)
+    .sort((a, b) => priorityScore(b) - priorityScore(a))
+    .slice(0, maxRowsToLabel)
+    .sort((a, b) => a.py - b.py || a.px - b.px);
+
+  // Greedy bounding-box collision solver inside plot bounds
+  const placedBoxes = rowsWithPos.map((r) => ({
+    x1: r.px - 9,
+    y1: r.py - 9,
+    x2: r.px + 9,
+    y2: r.py + 9,
+  }));
+  // Reserve reference-line label zones on the right edge
+  placedBoxes.push(
+    { x1: pad.left + plotW - 195, y1: capY - 20, x2: pad.left + plotW, y2: capY + 2 },
+    { x1: pad.left + plotW - 150, y1: meanY - 20, x2: pad.left + plotW, y2: meanY + 2 },
+  );
+
+  const overlaps = (a, b) => !(a.x2 < b.x1 || a.x1 > b.x2 || a.y2 < b.y1 || a.y1 > b.y2);
+  const labelEls = [];
+
+  for (const r of labelTargets) {
+    const shortId = r.id.length > 23 ? `${r.id.slice(0, 21)}..` : r.id;
+    const textW = shortId.length * 5.0 + 6;
+    const textH = 14;
+    const candidates = [
+      { dx: 11, dy: 4, anchor: "start" },
+      { dx: -11, dy: 4, anchor: "end" },
+      { dx: 11, dy: -12, anchor: "start" },
+      { dx: -11, dy: -12, anchor: "end" },
+      { dx: 11, dy: 18, anchor: "start" },
+      { dx: -11, dy: 18, anchor: "end" },
+      { dx: 14, dy: -26, anchor: "start" },
+      { dx: -14, dy: -26, anchor: "end" },
+      { dx: 14, dy: 30, anchor: "start" },
+      { dx: -14, dy: 30, anchor: "end" },
+      { dx: 22, dy: -40, anchor: "start" },
+      { dx: -22, dy: -40, anchor: "end" },
+      { dx: 22, dy: 44, anchor: "start" },
+      { dx: -22, dy: 44, anchor: "end" },
+      { dx: 0, dy: -22, anchor: "middle" },
+      { dx: 0, dy: 28, anchor: "middle" },
+      { dx: 36, dy: 56, anchor: "start" },
+      { dx: -36, dy: 56, anchor: "end" },
+      { dx: 36, dy: -54, anchor: "start" },
+      { dx: -36, dy: -54, anchor: "end" },
+      { dx: 0, dy: 58, anchor: "middle" },
+      { dx: 0, dy: -56, anchor: "middle" },
+      { dx: 64, dy: 70, anchor: "start" },
+      { dx: -64, dy: 70, anchor: "end" },
+    ];
+
+    let chosen = null;
+    for (const c of candidates) {
+      const tx = r.px + c.dx;
+      const ty = r.py + c.dy;
+      const bx1 = c.anchor === "start" ? tx - 2 : c.anchor === "end" ? tx - textW + 2 : tx - textW / 2;
+      const bx2 = bx1 + textW;
+      const by1 = ty - 11;
+      const by2 = by1 + textH;
+      if (bx1 < pad.left + 4 || bx2 > pad.left + plotW - 4 || by1 < pad.top + 4 || by2 > pad.top + plotH - 4) continue;
+      const box = { x1: bx1, y1: by1, x2: bx2, y2: by2 };
+      if (!placedBoxes.some((b) => overlaps(box, b))) {
+        chosen = { tx, ty, anchor: c.anchor, box };
+        break;
+      }
+    }
+    if (!chosen) continue;
+    placedBoxes.push({
+      x1: chosen.box.x1 - 2,
+      y1: chosen.box.y1 - 1,
+      x2: chosen.box.x2 + 2,
+      y2: chosen.box.y2 + 1,
+    });
+    const dist = Math.hypot(chosen.tx - r.px, chosen.ty - r.py);
+    const lx2 = chosen.anchor === "start" ? chosen.tx - 3 : chosen.anchor === "end" ? chosen.tx + 3 : chosen.tx;
+    const ly2 = chosen.ty - 3.5;
+    const leader = dist > 15
+      ? `<line x1="${r.px.toFixed(1)}" y1="${r.py.toFixed(1)}" x2="${lx2.toFixed(1)}" y2="${ly2.toFixed(1)}" stroke="#94a3b8" stroke-width="0.9" stroke-dasharray="2 2"/>`
       : "";
-    return `<g><circle cx="${cx}" cy="${cy}" r="${radius}" fill="${color}" fill-opacity="0.88" stroke="${stroke}" stroke-width="1.5"><title>${escXml(`${r.id} | ${r.domain} | score=${(r.score * 100).toFixed(1)}% | cost=$${r.costUsd.toFixed(2)}`)}</title></circle>${label}</g>`;
+    labelEls.push(
+      `${leader}<rect x="${chosen.box.x1.toFixed(1)}" y="${chosen.box.y1.toFixed(1)}" width="${textW.toFixed(1)}" height="${textH}" rx="3" fill="#ffffff" fill-opacity="0.82"/><text x="${chosen.tx.toFixed(1)}" y="${chosen.ty.toFixed(1)}" text-anchor="${chosen.anchor}" font-size="9.5" font-weight="500" fill="#1e293b">${escXml(shortId)}</text>`,
+    );
+  }
+
+  const dots = rowsWithPos.map((r) => {
+    const color = DOMAIN_COLORS[r.domain] || DOMAIN_COLORS.Unknown;
+    const radius = r.grading === "checks" ? 6.5 : 6;
+    const stroke = r.measured ? "#ffffff" : "#0f172a";
+    return `<g>${renderGraderMarker(r.grading, r.px, r.py, radius, color, stroke)}<title>${escXml(`${r.id} | ${r.domain} | ${r.grading} | score=${(r.score * 100).toFixed(1)}% | cost=$${r.costUsd.toFixed(2)}`)}</title></g>`;
   });
 
+  const sideX = pad.left + plotW + 22;
   const legend = Object.entries(DOMAIN_COLORS)
     .filter(([dom]) => dom !== "Unknown" || analysis.rows.some((r) => r.domain === "Unknown"))
     .map(([dom, color], idx) => {
-      const y = pad.top + 18 + idx * 26;
-      const lx = pad.left + plotW + 24;
+      const y = pad.top + 30 + idx * 26;
       const domRows = analysis.rows.filter((r) => r.domain === dom);
       const domMean = domRows.length ? (domRows.reduce((a, b) => a + b.score, 0) / domRows.length) * 100 : 0;
-      return `<circle cx="${lx}" cy="${y}" r="6" fill="${color}"/><text x="${lx + 14}" y="${y + 4}" font-size="12" fill="#1e293b">${escXml(DOMAIN_SHORT[dom])} (${domRows.length}, ${domMean.toFixed(0)}%)</text>`;
+      return `<circle cx="${sideX + 10}" cy="${y}" r="5.5" fill="${color}"/><text x="${sideX + 23}" y="${y + 4}" font-size="11.5" fill="#1e293b">${escXml(DOMAIN_SHORT[dom])} (${domRows.length}, ${domMean.toFixed(1)}%)</text>`;
     });
+
+  const checksN = analysis.rows.filter((r) => r.grading === "checks").length;
+  const cjN = analysis.rows.filter((r) => r.grading === "checks-judge").length;
+  const rubN = analysis.rows.filter((r) => r.grading === "rubric").length;
+  const graderY = pad.top + 166;
+  const kpiY = pad.top + 286;
+  const zeroFails = analysis.rows.filter((r) => !r.measured || r.score <= 0).length;
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="Segoe UI, Inter, Arial, sans-serif">
   <rect width="${W}" height="${H}" fill="#ffffff"/>
-  <text x="${pad.left}" y="34" font-size="20" font-weight="700" fill="#0f172a">${escXml(analysis.submission)} — PLE Dev Set Score vs. Cost</text>
-  <text x="${pad.left}" y="56" font-size="12.5" fill="#475569">Model: ${escXml(analysis.model)}  |  Mean Score: ${(analysis.summary.meanScore * 100).toFixed(1)}%  |  Total Est. Cost: $${analysis.summary.totalCostUsd.toFixed(2)}  |  Cache Hit: ${analysis.summary.cacheHitRate.toFixed(1)}%</text>
+  <text x="${pad.left}" y="34" font-size="20" font-weight="700" fill="#0f172a">${escXml(analysis.submission)} — PLE Dev Set Score vs. Estimated API Cost</text>
+  <text x="${pad.left}" y="58" font-size="12.5" fill="#475569">Model: ${escXml(analysis.model)}  |  Mean Score: ${(analysis.summary.meanScore * 100).toFixed(2)}%  |  Total Est. Cost: $${analysis.summary.totalCostUsd.toFixed(2)}  |  KV Cache Hit: ${analysis.summary.cacheHitRate.toFixed(1)}%</text>
+
+  <!-- Performance regime shading -->
+  <rect x="${pad.left}" y="${pad.top}" width="${plotW}" height="${(strongY - pad.top).toFixed(1)}" fill="#f0fdf4" fill-opacity="0.55"/>
+  <rect x="${pad.left}" y="${capY.toFixed(1)}" width="${plotW}" height="${(pad.top + plotH - capY).toFixed(1)}" fill="#fffbeb" fill-opacity="0.7"/>
+  <text x="${pad.left + 8}" y="${pad.top + 15}" font-size="10" font-weight="600" fill="#15803d">Strong Delivery Zone (&gt;=70%)</text>
+  <text x="${pad.left + 8}" y="${pad.top + plotH - 8}" font-size="10" font-weight="600" fill="#b45309">Asymmetric Cliff Zone (&lt;=40%: G=0 forfeits 0.6·O')</text>
 
   ${gridLines.join("\n  ")}
 
-  <line x1="${pad.left}" y1="${capY.toFixed(1)}" x2="${pad.left + plotW}" y2="${capY.toFixed(1)}" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="6 4"/>
-  <text x="${pad.left + plotW - 6}" y="${(capY - 6).toFixed(1)}" text-anchor="end" font-size="11" font-weight="600" fill="#b45309">G=0 Hard-Constraint Cap (40%)</text>
+  <line x1="${pad.left}" y1="${capY.toFixed(1)}" x2="${pad.left + plotW}" y2="${capY.toFixed(1)}" stroke="#d97706" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <text x="${pad.left + plotW - 6}" y="${(capY - 6).toFixed(1)}" text-anchor="end" font-size="11" font-weight="700" fill="#b45309">G=0 Hard-Constraint Cap (40%)</text>
 
   <line x1="${pad.left}" y1="${meanY.toFixed(1)}" x2="${pad.left + plotW}" y2="${meanY.toFixed(1)}" stroke="#0f766e" stroke-width="1.8" stroke-dasharray="4 4"/>
-  <text x="${pad.left + plotW - 6}" y="${(meanY - 6).toFixed(1)}" text-anchor="end" font-size="11" font-weight="600" fill="#0f766e">Mean Score (${(analysis.summary.meanScore * 100).toFixed(1)}%)</text>
+  <text x="${pad.left + plotW - 6}" y="${(meanY - 6).toFixed(1)}" text-anchor="end" font-size="11" font-weight="700" fill="#0f766e">Mean Score (${(analysis.summary.meanScore * 100).toFixed(1)}%)</text>
 
   <rect x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}" fill="none" stroke="#94a3b8" stroke-width="1.2"/>
+  ${labelEls.join("\n  ")}
   ${dots.join("\n  ")}
 
-  <text x="${pad.left + plotW / 2}" y="${H - 20}" text-anchor="middle" font-size="13" font-weight="600" fill="#334155">Estimated API Cost per Task (USD)</text>
+  <text x="${pad.left + plotW / 2}" y="${H - 20}" text-anchor="middle" font-size="13" font-weight="600" fill="#334155">Estimated API Cost per Task (USD, ref: $5/M in · $0.50/M cache · $25/M out)</text>
   <text x="22" y="${pad.top + plotH / 2}" text-anchor="middle" font-size="13" font-weight="600" fill="#334155" transform="rotate(-90 22 ${pad.top + plotH / 2})">Normalized PLE Score (%)</text>
 
-  <text x="${pad.left + plotW + 18}" y="${pad.top - 4}" font-size="12.5" font-weight="700" fill="#0f172a">Disciplines (n, mean)</text>
+  <!-- Right Sidebar: Disciplines, Grader Markers, Run Summary -->
+  <rect x="${sideX - 6}" y="${pad.top}" width="214" height="142" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="${sideX + 6}" y="${pad.top + 18}" font-size="12" font-weight="700" fill="#0f172a">Disciplines (n, mean)</text>
   ${legend.join("\n  ")}
+
+  <rect x="${sideX - 6}" y="${graderY - 12}" width="214" height="106" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="${sideX + 6}" y="${graderY + 6}" font-size="12" font-weight="700" fill="#0f172a">Grader Marker Shape</text>
+  ${renderGraderMarker("checks", sideX + 10, graderY + 26, 5.5, "#475569", "#ffffff")}
+  <text x="${sideX + 23}" y="${graderY + 30}" font-size="11.5" fill="#1e293b">checks (${checksN} tasks)</text>
+  ${renderGraderMarker("checks-judge", sideX + 10, graderY + 50, 5.5, "#475569", "#ffffff")}
+  <text x="${sideX + 23}" y="${graderY + 54}" font-size="11.5" fill="#1e293b">checks-judge (${cjN} tasks)</text>
+  ${renderGraderMarker("rubric", sideX + 10, graderY + 74, 5.5, "#475569", "#ffffff")}
+  <text x="${sideX + 23}" y="${graderY + 78}" font-size="11.5" fill="#1e293b">rubric (${rubN} tasks)</text>
+
+  <rect x="${sideX - 6}" y="${kpiY - 12}" width="214" height="156" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="${sideX + 6}" y="${kpiY + 8}" font-size="12" font-weight="700" fill="#0f172a">Run Efficiency Summary</text>
+  <text x="${sideX + 6}" y="${kpiY + 30}" font-size="11.5" fill="#334155">Measured: <tspan font-weight="700" fill="#0f172a">${analysis.summary.measuredCount} / ${analysis.summary.taskCount}</tspan></text>
+  <text x="${sideX + 6}" y="${kpiY + 50}" font-size="11.5" fill="#334155">Mean Cost: <tspan font-weight="700" fill="#0f172a">$${analysis.summary.meanCostUsd.toFixed(2)} / task</tspan></text>
+  <text x="${sideX + 6}" y="${kpiY + 70}" font-size="11.5" fill="#334155">Avg Runtime: <tspan font-weight="700" fill="#0f172a">${analysis.summary.meanMinutes.toFixed(1)} min</tspan></text>
+  <text x="${sideX + 6}" y="${kpiY + 90}" font-size="11.5" fill="#334155">KV Cache Hit: <tspan font-weight="700" fill="#0f766e">${analysis.summary.cacheHitRate.toFixed(1)}%</tspan></text>
+  <text x="${sideX + 6}" y="${kpiY + 110}" font-size="11.5" fill="#334155">Total Tokens: <tspan font-weight="700" fill="#0f172a">${(analysis.summary.totalInput / 1e6).toFixed(1)}M in</tspan></text>
+  <text x="${sideX + 6}" y="${kpiY + 130}" font-size="11.5" fill="#334155">Zero / Faults: <tspan font-weight="700" fill="${zeroFails === 0 ? "#15803d" : "#b91c1c"}">${zeroFails} tasks</tspan></text>
 </svg>`;
 }
 
 /** Generate Failure Breakdown & Discipline Summary SVG. */
 export function renderFailureBreakdownSvg(analysis) {
-  const W = 960;
-  const H = 500;
+  const W = 1040;
+  const H = 540;
   const disciplines = ["Mechanical engineering", "Electrical engineering", "Civil engineering", "Structural engineering"];
   const buckets = [
     { name: "Strong (>=0.70)", color: "#16a34a" },
@@ -228,43 +375,87 @@ export function renderFailureBreakdownSvg(analysis) {
     { name: "Unmeasured / Fault", color: "#64748b" },
   ];
 
+  const barLeft = 48;
+  const barMaxW = 310;
+  const capX = barLeft + Math.round(0.4 * barMaxW);
+  const meanX = barLeft + Math.round(analysis.summary.meanScore * barMaxW);
+
   const leftBars = disciplines.map((dom, idx) => {
     const items = analysis.rows.filter((r) => r.domain === dom);
     const mean = items.length ? items.reduce((a, b) => a + b.score, 0) / items.length : 0;
-    const y = 115 + idx * 72;
-    const barW = Math.round(mean * 280);
+    const capped = items.filter((r) => r.score > 0 && r.score <= 0.405).length;
+    const y = 122 + idx * 66;
+    const barW = Math.round(mean * barMaxW);
     const color = DOMAIN_COLORS[dom];
     return `
-      <text x="48" y="${y}" font-size="13" font-weight="600" fill="#1e293b">${escXml(DOMAIN_SHORT[dom])} (${items.length} tasks)</text>
-      <rect x="48" y="${y + 10}" width="280" height="24" rx="5" fill="#f1f5f9"/>
-      <rect x="48" y="${y + 10}" width="${barW}" height="24" rx="5" fill="${color}"/>
-      <text x="${56 + barW}" y="${y + 27}" font-size="12.5" font-weight="700" fill="#0f172a">${(mean * 100).toFixed(1)}%</text>`;
+      <text x="${barLeft}" y="${y}" font-size="12.5" font-weight="600" fill="#1e293b">${escXml(DOMAIN_SHORT[dom])} (${items.length} tasks · ${capped} capped &lt;=40%)</text>
+      <rect x="${barLeft}" y="${y + 8}" width="${barMaxW}" height="22" rx="5" fill="#f1f5f9"/>
+      <rect x="${barLeft}" y="${y + 8}" width="${barW}" height="22" rx="5" fill="${color}"/>
+      <text x="${barLeft + barW + 8}" y="${y + 24}" font-size="12.5" font-weight="700" fill="#0f172a">${(mean * 100).toFixed(1)}%</text>`;
   });
 
+  // Grader-type mini summary cards in bottom-left
+  const graderTypes = [
+    { key: "rubric", label: "Rubric" },
+    { key: "checks", label: "Checks" },
+    { key: "checks-judge", label: "Checks+Judge" },
+  ];
+  const graderCards = graderTypes.map((g, idx) => {
+    const items = analysis.rows.filter((r) => r.grading === g.key);
+    const mean = items.length ? (items.reduce((a, b) => a + b.score, 0) / items.length) * 100 : 0;
+    const capped = items.filter((r) => r.score > 0 && r.score <= 0.405).length;
+    const cx = barLeft + idx * 130;
+    return `
+      <rect x="${cx}" y="424" width="120" height="72" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+      <text x="${cx + 10}" y="444" font-size="11" font-weight="700" fill="#475569">${escXml(g.label)} (${items.length})</text>
+      <text x="${cx + 10}" y="469" font-size="18" font-weight="800" fill="#0f172a">${items.length ? `${mean.toFixed(1)}%` : "N/A"}</text>
+      <text x="${cx + 10}" y="486" font-size="10.5" fill="#b45309">${capped} hard-capped</text>`;
+  });
+
+  const rightLeft = 510;
+  const rightMaxW = 360;
+  const totalTasks = Math.max(1, analysis.rows.length);
   const maxCount = Math.max(1, ...buckets.map((b) => analysis.rows.filter((r) => r.bucket === b.name).length));
   const rightBars = buckets.map((b, idx) => {
     const count = analysis.rows.filter((r) => r.bucket === b.name).length;
-    const y = 110 + idx * 48;
-    const barW = Math.round((count / maxCount) * 230);
+    const pct = ((count / totalTasks) * 100).toFixed(0);
+    const y = 122 + idx * 46;
+    const barW = Math.round((count / maxCount) * rightMaxW);
     return `
-      <text x="470" y="${y}" font-size="12.5" fill="#1e293b">${escXml(b.name)}</text>
-      <rect x="470" y="${y + 8}" width="230" height="18" rx="4" fill="#f1f5f9"/>
-      <rect x="470" y="${y + 8}" width="${barW}" height="18" rx="4" fill="${b.color}"/>
-      <text x="${478 + barW}" y="${y + 22}" font-size="12" font-weight="700" fill="#0f172a">${count}</text>`;
+      <text x="${rightLeft}" y="${y}" font-size="12.5" font-weight="${count > 0 ? "600" : "400"}" fill="${count > 0 ? "#1e293b" : "#94a3b8"}">${escXml(b.name)}</text>
+      <rect x="${rightLeft}" y="${y + 8}" width="${rightMaxW}" height="18" rx="4" fill="#f1f5f9"/>
+      <rect x="${rightLeft}" y="${y + 8}" width="${barW}" height="18" rx="4" fill="${b.color}"/>
+      <text x="${rightLeft + barW + 8}" y="${y + 22}" font-size="12" font-weight="700" fill="${count > 0 ? "#0f172a" : "#94a3b8"}">${count}${count > 0 ? ` (${pct}%)` : ""}</text>`;
   });
+
+  const zeroCrashCount = analysis.rows.filter((r) => r.bucket.includes("Timed Out") || r.bucket.includes("Zero") || r.bucket.includes("Unmeasured")).length;
+  const cappedCount = analysis.rows.filter((r) => r.bucket === "Hard-Gate Capped (<=0.40)").length;
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="Segoe UI, Inter, Arial, sans-serif">
   <rect width="${W}" height="${H}" fill="#ffffff"/>
   <text x="48" y="36" font-size="20" font-weight="700" fill="#0f172a">${escXml(analysis.submission)} — Discipline Scores &amp; Failure Breakdown</text>
-  <text x="48" y="58" font-size="12.5" fill="#475569">Dev Set Tasks: ${analysis.summary.taskCount}  |  Measured: ${analysis.summary.measuredCount}  |  Mean Score: ${(analysis.summary.meanScore * 100).toFixed(1)}%  |  Avg Runtime: ${analysis.summary.meanMinutes.toFixed(1)} min</text>
+  <text x="48" y="58" font-size="12.5" fill="#475569">Dev Set Tasks: ${analysis.summary.taskCount}  |  Measured: ${analysis.summary.measuredCount}  |  Mean Score: ${(analysis.summary.meanScore * 100).toFixed(2)}%  |  Avg Runtime: ${analysis.summary.meanMinutes.toFixed(1)} min  |  KV Cache: ${analysis.summary.cacheHitRate.toFixed(1)}%</text>
 
-  <text x="48" y="90" font-size="14" font-weight="700" fill="#0f172a">Mean Score by Engineering Discipline</text>
+  <!-- Left Panel -->
+  <rect x="28" y="76" width="440" height="436" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="48" y="102" font-size="14" font-weight="700" fill="#0f172a">Mean Score by Engineering Discipline</text>
   ${leftBars.join("\n")}
+  <line x1="${capX}" y1="112" x2="${capX}" y2="376" stroke="#d97706" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="${capX - 5}" y="391" text-anchor="end" font-size="10" font-weight="700" fill="#b45309">40% G=0 cap</text>
+  <line x1="${meanX}" y1="112" x2="${meanX}" y2="376" stroke="#0f766e" stroke-width="1.3" stroke-dasharray="3 3"/>
+  <text x="${meanX + 5}" y="391" text-anchor="start" font-size="10" font-weight="700" fill="#0f766e">Mean ${(analysis.summary.meanScore * 100).toFixed(1)}%</text>
+  <text x="48" y="414" font-size="12.5" font-weight="700" fill="#0f172a">Mean Score by Grader Type</text>
+  ${graderCards.join("\n")}
 
-  <line x1="425" y1="78" x2="425" y2="${H - 36}" stroke="#e2e8f0" stroke-width="1.5"/>
-  <text x="470" y="90" font-size="14" font-weight="700" fill="#0f172a">Outcome &amp; Failure Buckets (G=1 vs. G=0)</text>
+  <!-- Right Panel -->
+  <rect x="488" y="76" width="524" height="436" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+  <text x="${rightLeft}" y="102" font-size="14" font-weight="700" fill="#0f172a">Outcome &amp; Failure Buckets (G=1 vs. G=0)</text>
   ${rightBars.join("\n")}
+
+  <rect x="${rightLeft}" y="446" width="480" height="48" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="${rightLeft + 14}" y="466" font-size="11.5" font-weight="700" fill="#0f172a">Key Diagnostic: ${zeroCrashCount === 0 ? "0 Timeouts · 0 Crashes · 100% Usable Artifacts" : `${zeroCrashCount} Zero/Timeout/Fault Tasks`}</text>
+  <text x="${rightLeft + 14}" y="484" font-size="11" fill="#475569">${cappedCount}/${analysis.summary.taskCount} tasks (${((cappedCount / totalTasks) * 100).toFixed(1)}%) sit in the &lt;=40% cliff — primary target of v1.0.0 fixes.</text>
 </svg>`;
 }
 
