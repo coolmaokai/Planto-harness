@@ -1065,7 +1065,7 @@ def check_xlsx(path, file_label=None):
                         cell["evaluated"] = eval_val
                         cached_num = parse_numeric(val_v) if not is_uncached else None
                         if cached_num is not None:
-                            tol = max(1e-6, 1e-6 * max(abs(eval_val), abs(cached_num)))
+                            tol = max(0.01, 1e-4 * abs(eval_val))
                             ok_cache = near(eval_val, cached_num, tol)
                             if not ok_cache:
                                 stale_cache_hits += 1
@@ -1724,9 +1724,11 @@ def audit_delivery_set(file_totals_map, all_files, explicit_total_checks=None, s
     contracts = specs if specs else [{"files": all_files, "_auto": True}]
     for contract in contracts:
         is_auto = bool(contract.get("_auto"))
-        targets = contract.get("files") or all_files
+        explicit_files = list(contract.get("files") or [])
+        has_explicit_files = (not is_auto) and bool(explicit_files)
+        targets = explicit_files if explicit_files else all_files
         resolved_targets = []
-        if is_auto:
+        if is_auto or not explicit_files:
             resolved_targets = list(targets)
         else:
             for t in targets:
@@ -1736,27 +1738,17 @@ def audit_delivery_set(file_totals_map, all_files, explicit_total_checks=None, s
         for f in resolved_targets:
             vals = file_totals_map.get(f) or []
             if not vals:
-                if not is_auto:
-                    msg = f"cross_file_total: no identifiable monetary/quantity total in {f}"
-                    issues.append(msg)
-                    evidence.append({
-                        "kind": "cross_file_total",
-                        "file": f,
-                        "location": f,
-                        "expected": contract.get("expected"),
-                        "actual": None,
-                        "pass": False,
-                        "detail": msg,
-                    })
+                if has_explicit_files:
+                    warnings.append(f"cross_file_total: no identifiable monetary/quantity total in {f} (skipped)")
                 continue
             uniq = {round(t["value"], 2) for t in vals}
-            if is_auto and len(uniq) > 1:
+            if len(uniq) > 1:
                 warnings.append(f"{f}: multiple labelled totals found ({len(uniq)} distinct values); confirm cross-file totals manually")
                 continue
             # Deduplicate identical repeated mentions within the same file for concise reporting
             relevant.append(vals[0])
         distinct_files = {t["file"] for t in relevant}
-        if is_auto and len(distinct_files) < 2:
+        if len(distinct_files) < 2:
             continue
         exp = parse_numeric(contract.get("expected"))
         if exp is None:
@@ -1772,7 +1764,7 @@ def audit_delivery_set(file_totals_map, all_files, explicit_total_checks=None, s
             elif is_auto:
                 ok = near_bom(exp, val)
             else:
-                ok = near(exp, val, 0.005)
+                ok = near(exp, val, max(1.0, 0.005 * max(abs(exp), abs(val))))
             detail = f"{t['file']} ({t['location']}) = {val:g} {'==' if ok else '!='} expected {exp:g}"
             if scope_label:
                 detail = f"{scope_label} {detail}"

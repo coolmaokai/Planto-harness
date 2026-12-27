@@ -2242,8 +2242,8 @@ test("v1.0.0 Unit: engineering-checks compiles xlsx_cell & cross_file_total, sur
       fs.writeFileSync(regCsv, "id,category,citation,status\nR1,Strength,ASCE 7-22,Pass\nR2,Drift,,Pass\n", "utf8");
       const livePy = buildMachineAuditPython([specMd, regCsv], tmpDir, [], []);
       const pyCode = livePy.replace(/^python3 - <<'__DSH_AUDIT_EOF__'\n/, "").replace(/\n__DSH_AUDIT_EOF__$/, "");
-      const execRes = spawnSync("python3", ["-c", pyCode], { encoding: "utf8", timeout: 10_000 });
-      assert.equal(execRes.status, 0, `live audit python failed: ${execRes.stderr}`);
+      const execRes = spawnSync("python3", ["-"], { input: pyCode, encoding: "utf8", timeout: 10_000 });
+      assert.equal(execRes.status, 0, `live audit python failed: ${execRes.stderr || execRes.error}`);
       const parsed = JSON.parse(execRes.stdout);
       assert.ok(Array.isArray(parsed.warnings) && parsed.warnings.length >= 1, "live linter must flag uncited reference / empty register citation");
     } finally {
@@ -2656,5 +2656,245 @@ test("v1.0.0 E2E: Category F upstream 502/timeout recovery (fresh-prefix compact
   } finally {
     srv2.wss.close();
     await mockPersist502Llm.close();
+  }
+});
+
+function findRealPython3() {
+  for (const bin of ["python3", "python"]) {
+    const probe = spawnSync(bin, ["-c", "import sys; print(sys.version_info[0])"], { encoding: "utf8", timeout: 3000 });
+    if (probe.status === 0 && String(probe.stdout || "").trim() === "3") return bin;
+  }
+  return null;
+}
+
+test("v1.0.0 Regression: cross_file_total skips non-monetary files without hard_failures, never starves LLM PMD, and still flags >=2 contradicting totals", async () => {
+  // 1) Static contract on generated Python script
+  const checks = compileContractMachineChecks([
+    { type: "cross_file_total", files: ["/app/design_record.json", "/app/calc.xlsx", "/app/basis.md", "/app/plan.dxf"] },
+  ]);
+  const auditPy = buildMachineAuditPython(["/app/design_record.json", "/app/calc.xlsx", "/app/basis.md", "/app/plan.dxf"], "/app", checks, []);
+  assert.match(auditPy, /warnings\.append\(f"cross_file_total: no identifiable monetary\/quantity total in \{f\} \(skipped\)"\)/);
+  assert.match(auditPy, /if len\(distinct_files\) < 2:\s+continue/);
+  assert.match(auditPy, /max\(1\.0,\s*0\.005 \* max\(abs\(exp\), abs\(val\)\)\)/);
+
+  // 2) Live Python 3 execution across all 5 cross_file_total edge cases (when python3 is installed on host/WSL)
+  const pyBin = findRealPython3();
+  if (pyBin) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-cft-reg-"));
+    try {
+      const fJson = path.join(tmpDir, "design_record.json");
+      const fMd = path.join(tmpDir, "design_basis.md");
+      const fDxf = path.join(tmpDir, "plan.dxf");
+      const fNotes = path.join(tmpDir, "notes.txt");
+      const fQuoteA = path.join(tmpDir, "quote_a.md");
+      const fQuoteB = path.join(tmpDir, "quote_b.md");
+      const fQuoteMatch = path.join(tmpDir, "quote_match.md");
+
+      fs.writeFileSync(fJson, JSON.stringify({ status: "ok", drift_ratio: 0.008 }), "utf8");
+      fs.writeFileSync(fMd, "# Design Basis\nAll governing load combinations satisfy D/C <= 0.90.\n", "utf8");
+      fs.writeFileSync(fDxf, "0\nSECTION\n2\nHEADER\n0\nENDSEC\n0\nEOF\n", "utf8");
+      fs.writeFileSync(fNotes, "Engineering calculation notes without currency totals.\n", "utf8");
+      fs.writeFileSync(fQuoteA, "# Cost Summary\nGrand Total: $10,000.00\n", "utf8");
+      fs.writeFileSync(fQuoteB, "# Executive Summary\nGrand Total: $12,500.00\n", "utf8");
+      fs.writeFileSync(fQuoteMatch, "# Executive Summary\nGrand Total: $10,010.00\n", "utf8");
+
+      const runAudit = (paths, compiled) => {
+        const script = buildMachineAuditPython(paths, tmpDir, compiled, []);
+        const code = script.replace(/^python3 - <<'__DSH_AUDIT_EOF__'\n/, "").replace(/\n__DSH_AUDIT_EOF__$/, "");
+        const res = spawnSync(pyBin, ["-"], { input: code, encoding: "utf8", timeout: 10_000 });
+        assert.equal(res.status, 0, `live audit python failed: ${res.stderr || res.error}`);
+        return JSON.parse(res.stdout);
+      };
+
+      // (a) 4 explicitly listed non-monetary files -> 0 hard_failures, 4 informational skipped warnings
+      const rNonMonetary = runAudit(
+        [fJson, fMd, fDxf, fNotes],
+        compileContractMachineChecks([{ type: "cross_file_total", files: [fJson, fMd, fDxf, fNotes] }]),
+      );
+      assert.deepEqual(rNonMonetary.hard_failures, [], "non-monetary files must never trigger cross_file_total hard_failures");
+      assert.equal(
+        rNonMonetary.warnings.filter((w) => w.includes("cross_file_total: no identifiable monetary/quantity total")).length,
+        4,
+        "explicitly listed non-monetary files should emit informational skipped warnings",
+      );
+
+      // (b) Wildcard empty files: [] with non-monetary files -> 0 hard_failures AND 0 cross_file_total warnings
+      const rWildcard = runAudit(
+        [fJson, fMd, fDxf, fNotes],
+        compileContractMachineChecks([{ type: "cross_file_total", files: [] }]),
+      );
+      assert.deepEqual(rWildcard.hard_failures, []);
+      assert.equal(rWildcard.warnings.filter((w) => w.includes("cross_file_total")).length, 0);
+
+      // (c) 1 monetary + 1 non-monetary -> 0 hard_failures (<2 monetary files)
+      const rOneMonetary = runAudit(
+        [fQuoteA, fJson],
+        compileContractMachineChecks([{ type: "cross_file_total", files: [fQuoteA, fJson] }]),
+      );
+      assert.deepEqual(rOneMonetary.hard_failures, [], "single monetary file + non-monetary file must NOT fail cross_file_total");
+
+      // (d) >=2 distinct files with contradicting totals -> MUST emit hard_failure
+      const rContradict = runAudit(
+        [fQuoteA, fQuoteB],
+        compileContractMachineChecks([{ type: "cross_file_total", files: [fQuoteA, fQuoteB] }]),
+      );
+      assert.ok(
+        rContradict.hard_failures.some((h) => h.includes("Cross-file total mismatch")),
+        `expected hard_failure for contradicting totals, got: ${JSON.stringify(rContradict.hard_failures)}`,
+      );
+
+      // (e) >=2 distinct files within default 0.5% tolerance ($10,000 vs $10,010) -> 0 hard_failures
+      const rWithinTol = runAudit(
+        [fQuoteA, fQuoteMatch],
+        compileContractMachineChecks([{ type: "cross_file_total", files: [fQuoteA, fQuoteMatch] }]),
+      );
+      assert.deepEqual(rWithinTol.hard_failures, [], "totals within default 0.5% tolerance must pass");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  // 3) E2E Orchestrator check: non-monetary cross_file_total warnings (0 hard_failures) must NOT trigger Fast-Reject and MUST reach LLM PMD
+  let pmdInvoked = false;
+  let pmdSawSkippedWarning = false;
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, {
+        content: `1. Deliverables: /app/design_record.json, /app/basis.md\n\`\`\`json\n${JSON.stringify({
+          deliverables: ["/app/design_record.json", "/app/basis.md"],
+          checks: [{ type: "cross_file_total", files: ["/app/design_record.json", "/app/basis.md"] }],
+        })}\n\`\`\``,
+      });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      pmdInvoked = true;
+      pmdSawSkippedWarning = msgText(body.messages[1]).includes("no identifiable monetary/quantity total");
+      return sendSse(res, {
+        content: "Checks Executed:\n- Audited /app/design_record.json and /app/basis.md independently.\nVERDICT: PASS",
+      });
+    }
+    if (body.messages.length === 2) {
+      return sendSse(res, {
+        toolCalls: [
+          { name: "write_file", args: { path: "/app/design_record.json", content: '{"ok":true}' } },
+          { name: "write_file", args: { path: "/app/basis.md", content: "# Design Basis\nVerified." } },
+        ],
+      });
+    }
+    return sendSse(res, { content: "Status: done\nDelivered design_record.json and basis.md." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-neon", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 2 },
+  });
+
+  try {
+    const { outcome } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Deliver /app/design_record.json and /app/basis.md", limits: { agent_timeout_sec: 21600 } },
+      onExec: (cmd, memFs) => {
+        if (cmd.includes("__DSH_AUDIT_EOF__")) {
+          const rec = memFs.get("/app/design_record.json") || Buffer.alloc(0);
+          const md = memFs.get("/app/basis.md") || Buffer.alloc(0);
+          return {
+            exit_code: 0,
+            output: JSON.stringify({
+              workdir: "/app",
+              audited: [
+                { path: "/app/design_record.json", exists: rec.length > 0, kind: "file", size_bytes: rec.length, sha256: sha256Buf(rec), issues: [] },
+                { path: "/app/basis.md", exists: md.length > 0, kind: "file", size_bytes: md.length, sha256: sha256Buf(md), issues: [] },
+              ],
+              hard_failures: [],
+              warnings: [
+                "cross_file_total: no identifiable monetary/quantity total in /app/design_record.json (skipped)",
+                "cross_file_total: no identifiable monetary/quantity total in /app/basis.md (skipped)",
+              ],
+              evidence: [],
+            }),
+            truncated: false,
+            timed_out: false,
+          };
+        }
+        return { exit_code: 1, output: "", truncated: false, timed_out: false };
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(pmdInvoked, true, "cross_file_total skipped warnings must NOT fast-reject or starve LLM PMD");
+    assert.equal(pmdSawSkippedWarning, true, "LLM PMD should receive informational cross_file_total skipped warnings");
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("v1.0.0 Regression: check_xlsx formula-vs-cached tolerance allows 2-decimal display rounding (max(0.01, 1e-4*|val|)) while catching stale caches", () => {
+  const auditPy = buildMachineAuditPython(["/app/calc.xlsx"], "/app", [], []);
+  assert.match(auditPy, /tol = max\(0\.01,\s*1e-4 \* abs\(eval_val\)\)/);
+
+  const pyBin = findRealPython3();
+  if (!pyBin) return;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-xlsx-tol-"));
+  try {
+    const mkXlsxPy = `
+import sys, zipfile
+def make_xlsx(out_path, a1, b1, cached_c1):
+    ct = '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'
+    rels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
+    wb = '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Calc" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    wbrels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'
+    sheet = f'<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>{a1}</v></c><c r="B1"><v>{b1}</v></c><c r="C1"><f>A1*B1</f><v>{cached_c1}</v></c></row></sheetData></worksheet>'
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", ct)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("xl/workbook.xml", wb)
+        zf.writestr("xl/_rels/workbook.xml.rels", wbrels)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet)
+
+base = sys.argv[1]
+make_xlsx(base + "/rounded_2dec.xlsx", "104.0646666667", "3", "312.19")
+make_xlsx(base + "/rounded_small.xlsx", "0.617", "2", "1.23")
+make_xlsx(base + "/stale_cache.xlsx", "104.0646666667", "3", "320.00")
+make_xlsx(base + "/large_ok.xlsx", "500000", "2", "1000050")
+make_xlsx(base + "/large_stale.xlsx", "500000", "2", "1000500")
+`;
+    const gen = spawnSync(pyBin, ["-c", mkXlsxPy, tmpDir], { encoding: "utf8", timeout: 10_000 });
+    assert.equal(gen.status, 0, `xlsx fixture generator failed: ${gen.stderr}`);
+
+    const auditFile = (name) => {
+      const target = path.join(tmpDir, name);
+      const script = buildMachineAuditPython([target], tmpDir, [], []);
+      const code = script.replace(/^python3 - <<'__DSH_AUDIT_EOF__'\n/, "").replace(/\n__DSH_AUDIT_EOF__$/, "");
+      const res = spawnSync(pyBin, ["-"], { input: code, encoding: "utf8", timeout: 10_000 });
+      assert.equal(res.status, 0, `xlsx audit failed for ${name}: ${res.stderr || res.error}`);
+      return JSON.parse(res.stdout);
+    };
+
+    const rRounded = auditFile("rounded_2dec.xlsx");
+    assert.deepEqual(rRounded.hard_failures, [], `2-decimal display rounding (312.194 vs 312.19) must pass: ${JSON.stringify(rRounded.hard_failures)}`);
+
+    const rSmall = auditFile("rounded_small.xlsx");
+    assert.deepEqual(rSmall.hard_failures, [], `small-value 2-decimal rounding (1.234 vs 1.23) must pass: ${JSON.stringify(rSmall.hard_failures)}`);
+
+    const rStale = auditFile("stale_cache.xlsx");
+    assert.ok(
+      rStale.hard_failures.some((h) => h.includes("Stale/mismatched Excel cache")),
+      `genuinely stale cache (312.194 vs 320.00) must hard-fail, got: ${JSON.stringify(rStale.hard_failures)}`,
+    );
+
+    const rLargeOk = auditFile("large_ok.xlsx");
+    assert.deepEqual(rLargeOk.hard_failures, [], `large value within 1e-4 relative tol (1000000 vs 1000050) must pass`);
+
+    const rLargeStale = auditFile("large_stale.xlsx");
+    assert.ok(
+      rLargeStale.hard_failures.some((h) => h.includes("Stale/mismatched Excel cache")),
+      `large value outside 1e-4 relative tol (1000000 vs 1000500) must hard-fail`,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
