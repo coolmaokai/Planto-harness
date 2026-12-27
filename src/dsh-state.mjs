@@ -1,4 +1,4 @@
-// DSH Office v1.9.0 Headless State Engine for PLE (adapted from app/governance.cjs & app/file-broker.cjs).
+// DSH Office v1.9.3 Headless State Engine for PLE (adapted from app/governance.cjs, app/file-broker.cjs & app/isolated-workspace.cjs).
 // Runs inside the read-only PLE `serve` container and persists governance artifacts strictly under
 // `/tmp/.dsh-office/` inside the `task` container over PLE WebSocket RPC so workspace deliverables are never polluted.
 //
@@ -27,7 +27,8 @@ export const MAX_CAS_BYTES = 10 * 1024 * 1024;       // 10 MiB inline broker CAS
 export const MAX_SNAP_BYTES = 32 * 1024 * 1024;      // 32 MiB task-side Python CAS snapshot cap
 export const DEFAULT_LEASE_TTL_MS = 10 * 60 * 1000;  // 10 minutes per specialist node lease
 
-const CREDENTIAL_RE = /(^|\/)(vault[^/]*\.json|\.credentials[^/]*|auth\.json|wechat-openclaw\.json|im-channels\.json|local\.env)$/i;
+export const CREDENTIAL_RE =
+  /(^|[\\/])(?:vault[^\\/]*\.json|\.credentials[^\\/]*|\.env[^\\/]*|local\.env|auth\.json|wechat-openclaw\.json|im-channels\.json|\.ssh|\.aws|\.gnupg|\.npmrc|\.netrc|\.git-credentials|id_rsa|id_ed25519|[^\\/]+\.(?:pem|p12|pfx|key))(?:[\\/]|$)/i;
 
 export function sha256Buf(buf) {
   return createHash("sha256").update(Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf ?? ""), "utf8")).digest("hex");
@@ -279,7 +280,7 @@ export class DshOfficeState {
     return { ok: true, ...r, canon: perm.canon };
   }
 
-  async brokerWriteFile({ filePath, content, agentId = "worker", agentName = "Worker", agentRole = "employee", round = 0, readOnly = false }) {
+  async brokerWriteFile({ filePath, content, expectedHash, agentId = "worker", agentName = "Worker", agentRole = "employee", round = 0, readOnly = false }) {
     const perm = this.checkPermission({ filePath, op: "write", agentId, agentRole, readOnly });
     if (!perm.allowed) {
       await this.appendAudit({ kind: "permission_denied", op: "write", path: filePath, code: perm.code, agentId, agentName, agentRole, round });
@@ -291,8 +292,45 @@ export class DshOfficeState {
       ? await this.beginWriteWal({ canon: perm.canon, agentId, agentName, round, action: "write" })
       : null;
 
+    // Optional optimistic-lock check (ported from DSH Office file-broker.cjs expectedHash / ESTALE)
+    if (expectedHash !== undefined) {
+      let currentHash = null;
+      if (preWal && (!preWal.existedBefore || preWal.oldHash !== null)) {
+        currentHash = preWal.oldHash;
+      } else if (this.session) {
+        try {
+          const prev = await this.session.readFile(perm.canon);
+          if (!prev.truncated) currentHash = sha256Buf(prev.bytes);
+        } catch {
+          currentHash = null;
+        }
+      }
+      if (currentHash !== expectedHash) {
+        await this.appendAudit({
+          kind: "stale_write_rejected",
+          op: "write",
+          path: perm.canon,
+          code: "ESTALE",
+          agentId,
+          agentName,
+          agentRole,
+          round,
+          expectedHash,
+          actualHash: currentHash,
+        });
+        return {
+          ok: false,
+          code: "ESTALE",
+          expectedHash,
+          actualHash: currentHash,
+          reason: `[File Broker] Stale revision (ESTALE) for "${perm.canon}": expected sha256=${expectedHash ?? "null"}, actual=${currentHash ?? "null"}; re-read file before writing.`,
+        };
+      }
+    }
+
     const size = await this.session.writeFile(filePath, content, false, { internal: isInternal });
     const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(String(content ?? ""), "utf8");
+    const newHash = sha256Buf(dataBuf);
     const walEntry = preWal ? await this.commitWriteWal(preWal, dataBuf) : null;
 
     if (perm.requiresAudit) {
@@ -306,10 +344,10 @@ export class DshOfficeState {
         round,
         originalOwnerId: perm.lockHit?.ownerId || null,
         oldHash: walEntry?.oldHash || null,
-        newHash: walEntry?.newHash || sha256Buf(dataBuf),
+        newHash: walEntry?.newHash || newHash,
       });
     }
-    return { ok: true, size, canon: perm.canon, walEntry };
+    return { ok: true, size, canon: perm.canon, sha256: walEntry?.newHash || newHash, walEntry };
   }
 
   async brokerEditFile({ filePath, oldText, newText, replaceAll = false, agentId = "worker", agentName = "Worker", agentRole = "employee", round = 0, readOnly = false }) {
@@ -736,9 +774,51 @@ __DSH_RESTORE_EOF__`;
     if (!this.ledger) return null;
     const now = Date.now();
     const normDeliv = node.deliverable ? normalizeContainerPath(node.deliverable, this.workdir) : "";
-    const closure = ["closed", "unclosed", "undecidable"].includes(node.closure)
+
+    // Anti-stale SHA-256 superseded tracking (ported from DSH Office v1.9.3 governance.cjs recordNodeCheckpoint)
+    const expectedSha = node.deliverableSha256 || null;
+    let actualSha = node.currentSha256 !== undefined
+      ? (node.currentSha256 || null)
+      : (node.postReviewSha256 !== undefined ? (node.postReviewSha256 || null) : undefined);
+
+    if (actualSha === undefined && node.verifyDiskHash === true && normDeliv && this.session) {
+      try {
+        const rf = await this.session.readFile(normDeliv);
+        actualSha = rf.truncated ? null : sha256Buf(rf.bytes);
+      } catch {
+        actualSha = null;
+      }
+    }
+
+    let superseded = Boolean(node.superseded);
+    if (!superseded && expectedSha && actualSha !== undefined && actualSha !== expectedSha) {
+      superseded = true;
+    }
+    if (!superseded && expectedSha && normDeliv && Number(node.reviewStartedAt) > 0) {
+      const newerWal = this.wal.find(
+        (w) => w.path === normDeliv
+          && w.action !== "rollback"
+          && Number(w.committedAt || w.ts) > Number(node.reviewStartedAt)
+          && w.newHash
+          && w.newHash !== expectedSha,
+      );
+      if (newerWal) {
+        superseded = true;
+        actualSha = newerWal.newHash;
+      }
+    }
+
+    const rawClosure = ["closed", "unclosed", "undecidable"].includes(node.closure)
       ? node.closure
       : (node.approved ? "closed" : "unclosed");
+    const closure = superseded ? "unclosed" : rawClosure;
+    const approved = Boolean(node.approved) && !superseded && closure === "closed";
+
+    const baseIssues = Array.isArray(node.openIssues) ? node.openIssues.map(String) : [];
+    const openIssues = superseded
+      ? ["File changed during review (superseded SHA-256)", ...baseIssues.filter((x) => !/superseded|changed during review/i.test(x))]
+      : baseIssues;
+    const finalSha = actualSha !== undefined ? actualSha : expectedSha;
 
     const record = {
       id: node.id,
@@ -753,17 +833,21 @@ __DSH_RESTORE_EOF__`;
       },
       state: {
         closure,
-        undecidableReason: node.undecidableReason || null,
-        approved: Boolean(node.approved),
-        openIssues: Array.isArray(node.openIssues) ? node.openIssues.map(String) : [],
+        undecidableReason: superseded ? null : (node.undecidableReason || null),
+        approved,
+        superseded,
+        openIssues,
         escalated: Boolean(node.escalated),
         fastReview: Boolean(node.fastReview),
       },
       result: {
         deliverable: normDeliv,
-        sha256: node.deliverableSha256 || null,
+        sha256: finalSha,
+        ...(superseded ? { expectedSha256: expectedSha, superseded: true } : {}),
         bytes: Number(node.deliverableBytes) || 0,
-        reviewComment: String(node.reviewComment || "").slice(0, 1200),
+        reviewComment: String(
+          node.reviewComment || (superseded ? "Deliverable SHA-256 changed during review; marked unclosed (superseded)." : ""),
+        ).slice(0, 1200),
         reviewEvidence: String(node.reviewEvidence || "").slice(0, 600),
         machineSummary: String(node.machineSummary || "").slice(0, 400),
         report: String(node.report || "").slice(0, 4000),
@@ -782,7 +866,7 @@ __DSH_RESTORE_EOF__`;
             path: rel,
             ownerId: node.id,
             ownerName: node.name,
-            sha256: node.deliverableSha256 || null,
+            sha256: finalSha,
             lockedAt: now,
           };
         }
@@ -792,7 +876,7 @@ __DSH_RESTORE_EOF__`;
     this.ledger.decisions.push({
       at: now,
       stage: `review:${node.name}`,
-      summary: `${node.name} round ${record.process.round} -> ${closure}${record.state.fastReview ? " (fast-review 0-tok)" : ""}${record.result.reviewComment ? `: ${record.result.reviewComment.slice(0, 120)}` : ""}`,
+      summary: `${node.name} round ${record.process.round} -> ${closure}${superseded ? " [SUPERSEDED]" : ""}${record.state.fastReview ? " (fast-review 0-tok)" : ""}${record.result.reviewComment ? `: ${record.result.reviewComment.slice(0, 120)}` : ""}`,
     });
     if (this.ledger.decisions.length > 60) this.ledger.decisions = this.ledger.decisions.slice(-60);
 
@@ -921,7 +1005,8 @@ __DSH_RESTORE_EOF__`;
       ...specs.map((s, i) => {
         const n = this.ledger.nodes?.[s.id];
         const rsn = n?.state?.undecidableReason ? ` [${n.state.undecidableReason}]` : "";
-        const st = n ? `${n.state.closure}${rsn}${n.state.approved ? " [LOCKED]" : ""}` : "pending";
+        const sup = n?.state?.superseded ? " [SUPERSEDED]" : "";
+        const st = n ? `${n.state.closure}${rsn}${sup}${n.state.approved ? " [LOCKED]" : ""}` : "pending";
         const sha = n?.result?.sha256 ? ` (sha256:${n.result.sha256.slice(0, 10)})` : "";
         return `${i + 1}. **${s.name} (${s.title})** -> \`${s.deliverable || "(workspace)"}\` — Status: **${st}**${sha}`;
       }),

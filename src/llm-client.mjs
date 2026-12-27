@@ -1,8 +1,9 @@
-// Streaming OpenAI-compatible LLM client for PLE egress proxy & local models.
+// Streaming OpenAI-compatible LLM client for PLE egress proxy & local models (DSH Office v1.9.3 parity).
 // - Uses undici EnvHttpProxyAgent with 30-min idle timeout (matching PLE egress proxy).
 // - Preserves provider-specific reasoning fields (Claude thinking_blocks, Gemini extra_content, DeepSeek reasoning_content).
 // - Applies Claude prompt cache_control breakpoints automatically.
-// - Retries transient failures (408/409/429/5xx/dropped streams) with exponential backoff without polluting history.
+// - Detects HTTP 413 / request-too-large / input-exceeds as ContextFullError, auto-strips unsupported stream_options/reasoning_effort/max_completion_tokens on HTTP 400.
+// - Tracks consecutive upstream 502/504/timeout errors and attaches isUpstreamTimeout / consecutiveUpstreamErrors metadata so the orchestrator can trigger session reset & compaction cleanly.
 
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -11,15 +12,24 @@ import { EnvHttpProxyAgent, fetch } from "undici";
 const MAX_EFFORT_MODELS = ["claude", "glm", "gpt-6", "deepseek-v4"];
 const DEFAULT_RETRY_WAITS_MS = [5000, 15000, 30000, 60000, 120000];
 const CONTEXT_FULL_RE =
-  /context.?(length|window|size|limit)|prompt is too long|maximum prompt length|too many tokens|exceed[^.]{0,40}(token|context)/i;
+  /context.?(length|window|size|limit)|prompt is too long|maximum prompt length|too many tokens|exceed[^.]{0,40}(token|context)|request too large|payload too large|input.{0,40}exceeds/i;
+const UPSTREAM_TIMEOUT_RE =
+  /\b(502|504|524)\b|timed?\s*out|timeout|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|ETIMEDOUT|ECONNRESET|socket hang up|bad gateway|gateway timeout|upstream.{0,30}timeout/i;
 const UNSUPPORTED_PARAM_RE =
-  /unsupported|unrecogni[sz]ed|unknown|not supported|extra (inputs|fields)|unexpected/i;
+  /unsupported|unrecogni[sz]ed|unknown|not supported|extra (inputs|fields)|extra_forbidden|unexpected/i;
 const BAD_REQUEST_CODES = new Set([
   "invalid_request_error",
   "context_length_exceeded",
   "invalid_value",
   "invalid_prompt",
 ]);
+
+export function isUpstreamTimeoutFailure(status, errOrText) {
+  if (status === 502 || status === 504 || status === 524) return true;
+  const msg = String(errOrText?.message || errOrText || "");
+  const code = String(errOrText?.code || errOrText?.cause?.code || "");
+  return UPSTREAM_TIMEOUT_RE.test(`${msg} ${code}`);
+}
 
 export class ModelError extends Error {
   constructor(message) {
@@ -220,11 +230,18 @@ export class LlmClient {
     this.cacheMark = this.model.toLowerCase().includes("claude");
     this.retryWaitsMs = Array.isArray(opts.retryWaitsMs) ? opts.retryWaitsMs : DEFAULT_RETRY_WAITS_MS;
     this.sendReasoningEffort = opts.sendReasoningEffort !== false;
+    this.sendStreamOptions = opts.sendStreamOptions !== false;
     this.useMaxCompletionTokens = true;
+    this.consecutiveUpstreamErrors = 0;
+    this.maxUpstreamRetries = Math.max(1, Number(opts.maxUpstreamRetries ?? process.env.LLM_MAX_UPSTREAM_RETRIES ?? 2));
     this.dispatcher = new EnvHttpProxyAgent({
       headersTimeout: this.idleMs,
       bodyTimeout: this.idleMs,
     });
+  }
+
+  resetUpstreamErrors() {
+    this.consecutiveUpstreamErrors = 0;
   }
 
   async close() {
@@ -237,14 +254,19 @@ export class LlmClient {
 
   async chat({ session, messages, tools = [], toolChoice = "auto", signal, onText, phase = "worker", effortOverride }) {
     const reqEffort = effortOverride || this.effort;
+    let retryIdx = 0;
+    let paramAdaptations = 0;
+    let callUpstreamErrors = 0;
 
-    for (const waitMs of [...this.retryWaitsMs, null]) {
+    while (true) {
       const payload = {
         model: this.model,
         messages: applyClaudeCacheMarkers(messages, this.cacheMark),
         stream: true,
-        stream_options: { include_usage: true },
       };
+      if (this.sendStreamOptions) {
+        payload.stream_options = { include_usage: true };
+      }
       if (this.useMaxCompletionTokens) payload.max_completion_tokens = this.maxOutputTokens;
       else payload.max_tokens = this.maxOutputTokens;
 
@@ -258,6 +280,8 @@ export class LlmClient {
 
       let error;
       let retry = false;
+      let upstream = false;
+      let httpStatus = null;
       try {
         const res = await fetch(this.chatUrl, {
           method: "POST",
@@ -275,20 +299,33 @@ export class LlmClient {
           const reply = contentType.includes("application/json")
             ? parseJsonReply(await res.json(), onText)
             : await readSseReply(res.body, onText);
+          this.consecutiveUpstreamErrors = 0;
           if (reply.usage && session) {
             session.reportUsage(this.model, reply.usage, phase);
           }
           return reply;
         }
 
+        httpStatus = res.status;
         const errText = await res.text();
         const snippet = errText.slice(0, 4000);
-        if (res.status === 400 && CONTEXT_FULL_RE.test(snippet)) {
-          throw new ContextFullError(`model: HTTP 400 context full: ${snippet.slice(0, 300)}`);
+        if (res.status === 413 || (res.status === 400 && CONTEXT_FULL_RE.test(snippet))) {
+          throw new ContextFullError(`model: HTTP ${res.status} context full: ${snippet.slice(0, 300)}`);
         }
-        // Auto-adapt if a server rejects reasoning_effort (or a specific effort level like "max") or max_completion_tokens
-        if (res.status === 400 && (UNSUPPORTED_PARAM_RE.test(snippet) || /reasoning_effort/i.test(snippet))) {
+        // Auto-adapt if a server rejects stream_options, reasoning_effort (or "max"), or max_completion_tokens
+        if (
+          res.status === 400
+          && paramAdaptations < 4
+          && (UNSUPPORTED_PARAM_RE.test(snippet) || /reasoning_effort|stream_options|max_completion_tokens/i.test(snippet))
+        ) {
+          if (this.sendStreamOptions && /stream_options/i.test(snippet)) {
+            this.sendStreamOptions = false;
+            paramAdaptations += 1;
+            session?.log("endpoint does not accept stream_options; retrying without stream_options");
+            continue;
+          }
           if (this.sendReasoningEffort && /reasoning_effort/i.test(snippet)) {
+            paramAdaptations += 1;
             if (payload.reasoning_effort === "max") {
               this.effort = "high";
               effortOverride = "high";
@@ -301,24 +338,43 @@ export class LlmClient {
           }
           if (this.useMaxCompletionTokens && /max_completion_tokens/i.test(snippet)) {
             this.useMaxCompletionTokens = false;
+            paramAdaptations += 1;
             session?.log("endpoint does not accept max_completion_tokens; switching to max_tokens");
             continue;
           }
         }
         retry = [408, 409, 429].includes(res.status) || res.status >= 500;
+        upstream = isUpstreamTimeoutFailure(res.status, snippet);
         error = new (retry ? Error : ModelError)(`model: HTTP ${res.status}: ${snippet.slice(0, 300)}`);
+        error.httpStatus = res.status;
       } catch (caught) {
         if (caught instanceof ContextFullError || caught instanceof ModelError) {
           throw caught;
         }
-        error = caught;
+        error = caught instanceof Error ? caught : new Error(String(caught));
         retry = !signal?.aborted;
+        upstream = !signal?.aborted && isUpstreamTimeoutFailure(httpStatus, error);
       }
 
+      if (upstream) {
+        this.consecutiveUpstreamErrors += 1;
+        callUpstreamErrors += 1;
+        error.isUpstreamTimeout = true;
+        error.consecutiveUpstreamErrors = this.consecutiveUpstreamErrors;
+        if (httpStatus != null && error.httpStatus == null) error.httpStatus = httpStatus;
+        if (callUpstreamErrors >= this.maxUpstreamRetries) {
+          session?.log(
+            `[${phase}] ${callUpstreamErrors} consecutive upstream timeout/502/504 failure(s) (total=${this.consecutiveUpstreamErrors}); surfacing for session reset & compaction`,
+          );
+          throw error;
+        }
+      }
+
+      const waitMs = retryIdx < this.retryWaitsMs.length ? this.retryWaitsMs[retryIdx] : null;
+      retryIdx += 1;
       if (!retry || waitMs === null) throw error;
       session?.log(`[${phase}] ${String(error?.message || error).slice(0, 300)}; retry in ${Math.round(waitMs / 1000)}s`);
       await sleep(waitMs, undefined, { signal });
     }
-    throw new Error("model: retry loop exhausted");
   }
 }

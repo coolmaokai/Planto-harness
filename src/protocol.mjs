@@ -1,4 +1,4 @@
-// PLE Serve Protocol v1 client (WebSocket transport, concurrency guard, chunked file I/O, edit_file, HTTP proxy).
+// PLE Serve Protocol v1 client (WebSocket transport, concurrency guard, chunked file I/O, edit_file, HTTP proxy; DSH Office v1.9.3 usage accounting).
 // Follows docs/protocol.md strictly so malformed-frame penalties and in-flight deadlocks never happen.
 
 export const MAX_FRAME = 16 << 20;          // 16 MiB protocol frame cap
@@ -153,12 +153,13 @@ export class Session {
     this.summary = "";
     this.touchedFiles = new Set();
 
-    // Built-in Token Ledger (mirrors DSH Office token-ledger.cjs for score-vs-cost reporting)
+    // Built-in Token Ledger (mirrors DSH Office v1.9.3 token-ledger.cjs for score-vs-cost reporting)
     this.ledger = {
       calls: 0,
       inputTokens: 0,
       outputTokens: 0,
       cacheReadTokens: 0,
+      cacheCreationTokens: 0,
       byPhase: {},
     };
   }
@@ -188,26 +189,46 @@ export class Session {
 
   reportUsage(model, usage, phase = "worker") {
     if (!usage || typeof usage !== "object") return;
-    const input = safeTokenCount(usage.prompt_tokens ?? usage.input_tokens ?? 0);
-    const output = safeTokenCount(usage.completion_tokens ?? usage.output_tokens ?? 0);
     const cacheRead = safeTokenCount(
       usage.prompt_tokens_details?.cached_tokens
+      ?? usage.prompt_cache_hit_tokens
       ?? usage.cache_read_input_tokens
       ?? usage.cache_read_tokens
       ?? 0,
     );
+    const cacheCreation = safeTokenCount(
+      usage.cache_creation_input_tokens
+      ?? usage.prompt_tokens_details?.cache_creation_tokens
+      ?? 0,
+    );
+    const input = safeTokenCount(
+      usage.prompt_tokens != null
+        ? safeTokenCount(usage.prompt_tokens)
+        : (usage.input_tokens != null
+          ? safeTokenCount(usage.input_tokens) + cacheRead + cacheCreation
+          : 0),
+    );
+    const output = safeTokenCount(usage.completion_tokens ?? usage.output_tokens ?? 0);
     this.ledger.calls += 1;
     this.ledger.inputTokens += input;
     this.ledger.outputTokens += output;
     this.ledger.cacheReadTokens += cacheRead;
+    this.ledger.cacheCreationTokens += cacheCreation;
     if (!this.ledger.byPhase[phase]) {
-      this.ledger.byPhase[phase] = { calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
+      this.ledger.byPhase[phase] = {
+        calls: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+      };
     }
     const p = this.ledger.byPhase[phase];
     p.calls += 1;
     p.inputTokens += input;
     p.outputTokens += output;
     p.cacheReadTokens += cacheRead;
+    p.cacheCreationTokens += cacheCreation;
 
     this.sendRaw({
       type: "usage",

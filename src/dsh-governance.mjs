@@ -1,10 +1,10 @@
-// DSH Office v1.9.0 Hard-Governance Core (complete headless port of DSH Office app/governance.cjs & main.cjs DAG for PLE).
+// DSH Office v1.9.3 Hard-Governance Core (complete headless port of DSH Office app/governance.cjs, review-center.cjs, parameters.js & main.cjs DAG for PLE).
 // Maps directly onto PLE's scoring equation: s = 0.4*p + 0.6*G*O'
-//   1. Zero-Token Routing & Multi-Deliverable Task Mode Classifier (direct vs pmd / single-specialist vs multi-specialist DAG)
+//   1. Zero-Token Routing & Input/Output-Disambiguated Task Mode Classifier (direct vs pmd / single-specialist vs multi-specialist DAG)
 //   2. Frozen Acceptance Contract with SHA-256 digest + Compiled Machine Checks + Optional Multi-Specialist DAG Plan
-//   3. Strict Tri-State Blind Review Verdict Parser (closed / unclosed / undecidable + hard anti-fake-closure override)
+//   3. Strict Tri-State Blind Review Verdict Parser + Strict Evidence Gate (closed / unclosed / undecidable + hard anti-fake-closure override)
 //   4. Complete 4-Tier Progressive History Compaction WITH External Disk Spill (`/tmp/.dsh-office/tool-cache/`)
-//   5. DAG Dependency & Cycle Guard (`resolveSpecialistDag`), Same-Model Effort Escalation (`nextHigherEffort`), Dynamic Phase Scheduler
+//   5. Strict DAG Dependency, Duplicate-Deliverable & Cyclic-Edge Guard (`resolveSpecialistDag`), Same-Model Effort Escalation (`nextHigherEffort`), Dynamic Phase Scheduler
 
 import { createHash } from "node:crypto";
 import { compileContractMachineChecks } from "./engineering-checks.mjs";
@@ -47,9 +47,18 @@ export function classifyUndecidableReason(rawReason, comment = "", openIssues = 
   return UNDECIDABLE_REASON.NEED_DECISION;
 }
 
+const INPUT_FILENAME_LEAD_RE =
+  /(?:\b(?:read|reading|from|using|use|input|inputs|analyze|analyzing|analyse|analysing|inspect|inspecting|given|provided|attached|in|see|per|review|reviewing|audit|auditing|open|parse|parsing|based\s+on|refer\s+to)\b|读取|阅读|输入|基于|参考|根据|分析|使用|来自|附件|打开|从)\s*(?:the\s+|files?\s+|attached\s+|provided\s+|given\s+|source\s+|input\s+)*[`"'“「《(\[:：]*$/i;
+const OUTPUT_FILENAME_LEAD_RE =
+  /(?:\b(?:write|writing|create|creating|generate|generating|produce|producing|deliver|delivering|save|saving|output|build|building|compile|compiling|package|packaging)\b|输出为?|命名为|导出为?|保存为?|生成|交付|制作|另存为|写入)\s*(?:the\s+|files?\s+|final\s+)*[`"'“「《(\[:：]*$/i;
+const AFTER_TRANSFORM_RE = /^[”」》`"'）\])]?\s*(?:转为|转成|转换成|导出|生成|制作|输出|into\b|to\b)/i;
+const AFTER_DIR_TARGET_RE = /^[”」》`"'）\])]?\s*to\s+(?:disk\b|the\s+workspace\b|\/[^\s]+\/(?:\s|$|[.,;]))/i;
+const LIST_CONT_RE = /^(?:[”」》`"'）\])]?\s*(?:[,、;]\s*(?:and\b|or\b|&)?|(?:and\b|or\b|&))\s*(?:the\s+|files?\s+|attached\s+|provided\s+|given\s+|source\s+|input\s+)*[`"'“「《(\[]*)$/i;
+const COMPLEXITY_FILENAME_RE = /\b[a-z0-9_-]{2,40}\.(?:md|html|pdf|xlsx|docx|pptx|csv|py|json|ifc|dxf|zip)\b/gi;
+
 /**
- * Zero-Token Deterministic Task Complexity Classifier (ported from DSH Office governance.cjs classifyTaskMode).
- * Detects whether a task warrants multi-specialist DAG decomposition (e.g. Solver -> Report/Packager).
+ * Zero-Token Deterministic Task Complexity Classifier (ported from DSH Office parameters.js requestedOutputs & classifyTaskMode).
+ * Disambiguates read-only input filenames from requested output deliverables so input bundles do not trigger spurious multi-specialist splits.
  */
 export function classifyTaskComplexity(instruction = "") {
   const text = String(instruction || "").trim();
@@ -63,8 +72,33 @@ export function classifyTaskComplexity(instruction = "") {
   if (/\b(\.py|python|script|simulation|solver|fea|cfd|optimization)\b/i.test(text)) namedFormats.add("code");
   if (/\b(\.zip|archive|package|bundle)\b/i.test(text)) namedFormats.add("archive");
 
-  const fileMatches = [...new Set((text.match(/\b[a-z0-9_-]{2,40}\.(md|html|pdf|xlsx|docx|csv|py|json|ifc|dxf|zip)\b/gi) || []).map((x) => x.toLowerCase()))];
-  if (explicitMulti || fileMatches.length >= 2 || namedFormats.size >= 3) {
+  const outputFiles = new Set();
+  let prevWasInput = false;
+  let prevEnd = -1;
+  for (const m of text.matchAll(COMPLEXITY_FILENAME_RE)) {
+    const file = m[0];
+    const idx = m.index ?? 0;
+    const beforeRaw = text.slice(Math.max(0, idx - 140), idx);
+    const beforeToken = beforeRaw.replace(/(?:[A-Za-z0-9_.-]*\/)+$/, "").trimEnd();
+    const afterToken = text.slice(idx + file.length, idx + file.length + 48);
+
+    const between = prevEnd >= 0 ? text.slice(prevEnd, idx).replace(/(?:[A-Za-z0-9_.-]*\/)+$/, "") : "";
+    const continuedInputList = prevWasInput && between.length <= 48 && LIST_CONT_RE.test(between);
+    const precededByInput = INPUT_FILENAME_LEAD_RE.test(beforeToken) || continuedInputList;
+    const followedByTransform = AFTER_TRANSFORM_RE.test(afterToken)
+      && !(OUTPUT_FILENAME_LEAD_RE.test(beforeToken) && AFTER_DIR_TARGET_RE.test(afterToken));
+
+    prevEnd = idx + file.length;
+    if (precededByInput || followedByTransform) {
+      prevWasInput = precededByInput;
+      continue;
+    }
+    prevWasInput = false;
+    outputFiles.add(file.toLowerCase());
+  }
+
+  const fileMatches = [...outputFiles];
+  if (explicitMulti || fileMatches.length >= 2 || (namedFormats.size >= 3 && fileMatches.length !== 1)) {
     reasons.push("multiple distinct deliverables/formats");
   }
 
@@ -165,15 +199,20 @@ export function chooseExecutionMode(session, envMode = process.env.DSH_MODE || "
 }
 
 /**
- * Resolve specialist DAG dependencies ("after" names/ids -> canonical ids), dropping unknown refs, self-refs, and cycles.
- * Ported directly from DSH Office app/main.cjs lines 1417-1422.
+ * Resolve specialist DAG dependencies ("after" names/ids -> canonical ids), dropping unknown refs, self-refs,
+ * ONLY cyclic edges (preserving all valid non-cyclic deps), and serializing/deduplicating any overlapping
+ * deliverable paths so concurrent DAG execution (`DSH_DAG_CONCURRENCY=2`) can NEVER clobber the same file.
+ * Ported from DSH Office v1.9.3 app/main.cjs lines 1455-1483.
  */
 export function resolveSpecialistDag(rawSpecialists = [], maxSpecialists = 3) {
   const input = Array.isArray(rawSpecialists) ? rawSpecialists.filter((s) => s && typeof s === "object").slice(0, maxSpecialists) : [];
   if (input.length === 0) return [];
 
+  const seenIds = new Set();
   const nodes = input.map((s, idx) => {
-    const id = String(s.id || `spec_${idx + 1}`).trim().replace(/[^a-zA-Z0-9_-]/g, "_") || `spec_${idx + 1}`;
+    let id = String(s.id || `spec_${idx + 1}`).trim().replace(/[^a-zA-Z0-9_-]/g, "_") || `spec_${idx + 1}`;
+    if (seenIds.has(id.toLowerCase())) id = `${id}_${idx + 1}`;
+    seenIds.add(id.toLowerCase());
     const name = String(s.name || `Specialist-${idx + 1}`).trim();
     const title = String(s.title || "Principal Engineer").trim();
     const deliverable = String(s.deliverable || (Array.isArray(s.deliverables) ? s.deliverables[0] : "") || "").trim();
@@ -207,26 +246,80 @@ export function resolveSpecialistDag(rawSpecialists = [], maxSpecialists = 3) {
     )];
   }
 
-  // DFS cycle detector (exact DSH Office cycle guard)
-  const hasCycle = () => {
-    const seen = new Set();
-    const stack = new Set();
-    const visit = (id) => {
-      if (stack.has(id)) return true;
-      if (seen.has(id)) return false;
-      seen.add(id);
-      stack.add(id);
-      const node = nodes.find((x) => x.id === id);
-      const cyclic = (node?.deps || []).some(visit);
-      stack.delete(id);
-      return cyclic;
-    };
-    return nodes.some((n) => visit(n.id));
+  const canReach = (startId, targetId, adj) => {
+    if (startId === targetId) return true;
+    const visited = new Set([startId]);
+    const queue = [startId];
+    while (queue.length) {
+      const cur = queue.shift();
+      for (const nxt of adj.get(cur) || []) {
+        if (nxt === targetId) return true;
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+    return false;
   };
 
-  if (hasCycle()) {
-    for (const n of nodes) n.deps = [];
+  // Targeted cyclic-edge breaker: remove ONLY edges (u -> v) where v can reach u (same cyclic SCC),
+  // preserving every valid non-cyclic dependency across the DAG.
+  const origAdj = new Map(nodes.map((n) => [n.id, [...n.deps]]));
+  for (const n of nodes) {
+    n.deps = n.deps.filter((depId) => !canReach(depId, n.id, origAdj));
   }
+
+  // Strict Duplicate-Deliverable Safety Guard:
+  // Prevent any two parallel specialists from owning/writing the same deliverable path.
+  const normDelivKey = (p) => String(p || "").replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "").trim().toLowerCase();
+  const curAdj = () => new Map(nodes.map((n) => [n.id, n.deps]));
+  const ownerByDeliv = new Map(); // normKey -> node
+
+  for (const n of nodes) {
+    const uniqueDelivs = [];
+    const localSeen = new Set();
+    for (const d of n.deliverables) {
+      const k = normDelivKey(d);
+      if (!k || localSeen.has(k)) continue;
+      localSeen.add(k);
+      uniqueDelivs.push(d);
+    }
+
+    const nonDupDelivs = [];
+    const dupOwners = [];
+    for (const d of uniqueDelivs) {
+      const k = normDelivKey(d);
+      const prevOwner = ownerByDeliv.get(k);
+      if (prevOwner && prevOwner.id !== n.id) {
+        dupOwners.push({ key: k, path: d, prevOwner });
+      } else {
+        nonDupDelivs.push({ key: k, path: d });
+      }
+    }
+
+    // Serialize against prior owner(s) of any overlapping path so they can NEVER run concurrently
+    for (const { prevOwner } of dupOwners) {
+      const adj = curAdj();
+      const alreadyOrdered = canReach(n.id, prevOwner.id, adj) || canReach(prevOwner.id, n.id, adj);
+      if (!alreadyOrdered && !n.deps.includes(prevOwner.id)) {
+        n.deps.push(prevOwner.id);
+      }
+    }
+
+    // If this node owns other distinct deliverables, deduplicate the overlapping secondary path(s);
+    // if the overlapping path is its ONLY deliverable, keep it strictly serialized and advance the chain owner.
+    if (nonDupDelivs.length > 0) {
+      n.deliverables = nonDupDelivs.map((x) => x.path);
+      n.deliverable = n.deliverables[0] || "";
+      for (const { key } of nonDupDelivs) ownerByDeliv.set(key, n);
+    } else {
+      n.deliverables = uniqueDelivs;
+      n.deliverable = n.deliverables[0] || "";
+      for (const { key } of dupOwners) ownerByDeliv.set(key, n);
+    }
+  }
+
   for (const n of nodes) delete n._after;
   return nodes;
 }
@@ -293,11 +386,44 @@ export function freezeEngineeringContract(rawText) {
   };
 }
 
+function extractChecksExecutedContent(text) {
+  const m = String(text || "").match(
+    /(?:^|\n)\s*(?:#{1,3}\s*|\*{0,2})Checks\s+Executed\s*:?\*{0,2}[ \t]*([\s\S]*?)(?=(?:\n\s*(?:#{1,3}\s*|\*{0,2})VERDICT\s*:)|$)/i,
+  );
+  if (!m) return "";
+  return m[1].replace(/^\s*[-*•\d.)]+\s*/gm, "").trim();
+}
+
+function stripVerdictHeaders(text) {
+  return String(text || "")
+    .replace(/(?:^|\n)\s*(?:#{1,3}\s*|\*{0,2})VERDICT\s*:\s*(?:PASS|REWORK|UNDECIDABLE)\b[^\n]*/gi, "")
+    .trim();
+}
+
+function evaluatePassEvidence(text) {
+  const checksContent = extractChecksExecutedContent(text);
+  if (checksContent.length >= 10) {
+    return { ok: true, evidence: `Checks Executed: ${checksContent}`.slice(0, 400) };
+  }
+  const stripped = stripVerdictHeaders(text);
+  if (
+    stripped.length >= 25
+    && /(?:\/[\w.-]+|\.[a-z0-9]{1,6}\b|\d+(?:\.\d+)?|check|verif|audit|recomput|gate|constraint|formula|file|script|margin|passed|zero\b|deliverable|register|provenance|scope)/i.test(stripped)
+  ) {
+    return { ok: true, evidence: stripped.slice(0, 400) };
+  }
+  return { ok: false, evidence: stripped.slice(0, 200) };
+}
+
 /**
  * Parse PMD Independent Blind Verifier verdict under strict tri-state closure (closed / unclosed / undecidable).
+ * Enforces DSH Office v1.9.3 Strict Blind-Verdict Evidence Gate (ported from review-center.cjs validBlind & governance.cjs):
+ *   - Rejects bare `PASS` / `VERDICT: PASS` lacking `Checks Executed:` or concrete verification evidence (>= 25 chars).
+ *   - Rejects JSON `closure: "closed"` when `openIssues` is non-empty, `evidence` is blank, or `pass === false`.
  * Supports BOTH JSON verdicts (DSH Office governance.cjs format) AND `VERDICT: PASS|REWORK|UNDECIDABLE` headers.
  */
-export function parseBlindVerdict(rawText) {
+export function parseBlindVerdict(rawText, opts = {}) {
+  const strictEvidence = opts.strictEvidence !== false;
   const text = String(rawText || "").trim();
   if (!text) {
     return {
@@ -311,7 +437,7 @@ export function parseBlindVerdict(rawText) {
     };
   }
 
-  // Try structured JSON verdict first (matches DSH Office governance.cjs)
+  // Try structured JSON verdict first (matches DSH Office governance.cjs & review-center.cjs validBlind)
   const fencedJson = text.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/i);
   const jsonCandidate = fencedJson ? fencedJson[1].trim() : (text.startsWith("{") && text.endsWith("}") ? text : "");
   if (jsonCandidate) {
@@ -319,12 +445,31 @@ export function parseBlindVerdict(rawText) {
       const obj = JSON.parse(jsonCandidate);
       if (obj && typeof obj === "object" && (obj.closure || typeof obj.pass === "boolean")) {
         const rawClosure = String(obj.closure || "").trim().toLowerCase();
-        const closure = Object.values(CLOSURE).includes(rawClosure)
+        let closure = Object.values(CLOSURE).includes(rawClosure)
           ? rawClosure
           : (obj.pass === true ? CLOSURE.CLOSED : CLOSURE.UNCLOSED);
         const openIssues = Array.isArray(obj.openIssues) ? obj.openIssues.map((x) => String(x || "").trim()).filter(Boolean) : [];
-        const comment = String(obj.comment || "").trim();
+        let comment = String(obj.comment || "").trim();
         const evidence = String(obj.evidence || "").trim();
+
+        const claimedPass = closure === CLOSURE.CLOSED;
+        let evidenceDemoted = false;
+        if (strictEvidence && closure === CLOSURE.CLOSED) {
+          const demoteReasons = [];
+          if (obj.pass === false) demoteReasons.push("pass=false contradicts closure=\"closed\"");
+          if (openIssues.length > 0) demoteReasons.push(`openIssues is non-empty (${openIssues.length} item(s))`);
+          if (!evidence) demoteReasons.push("verification evidence is blank");
+          if (demoteReasons.length > 0) {
+            closure = CLOSURE.UNCLOSED;
+            evidenceDemoted = true;
+            const reasonLine = `Strict Blind-Verdict Evidence Gate demoted closure="closed" -> unclosed (${demoteReasons.join("; ")}).`;
+            if (!openIssues.some((x) => /Evidence Gate|evidence is blank/i.test(x))) {
+              openIssues.unshift(reasonLine);
+            }
+            comment = comment ? `${reasonLine} ${comment}` : reasonLine;
+          }
+        }
+
         const status = closure === CLOSURE.CLOSED
           ? VERDICT.PASS
           : (closure === CLOSURE.UNDECIDABLE ? VERDICT.UNDECIDABLE : VERDICT.REWORK);
@@ -338,6 +483,8 @@ export function parseBlindVerdict(rawText) {
           openIssues,
           evidence,
           comment,
+          claimedPass,
+          evidenceDemoted,
           gaps: status === VERDICT.PASS ? "" : (openIssues.length ? `${comment}\n${openIssues.map((x, i) => `${i + 1}. ${x}`).join("\n")}`.trim() : (comment || text)),
         };
       }
@@ -348,6 +495,20 @@ export function parseBlindVerdict(rawText) {
 
   const upper = text.toUpperCase();
   if (/^PASS[.!\s]*$/.test(upper)) {
+    if (strictEvidence) {
+      const reason = "Strict Blind-Verdict Evidence Gate rejected bare PASS with zero concrete verification evidence (must include Checks Executed: or >= 25 chars of concrete file/number/check evidence).";
+      return {
+        status: VERDICT.REWORK,
+        closure: CLOSURE.UNCLOSED,
+        undecidableReason: null,
+        openIssues: [reason],
+        evidence: "",
+        comment: reason,
+        claimedPass: true,
+        evidenceDemoted: true,
+        gaps: `VERDICT: REWORK\n1. [EVIDENCE GATE] ${reason}`,
+      };
+    }
     return {
       status: VERDICT.PASS,
       closure: CLOSURE.CLOSED,
@@ -355,6 +516,8 @@ export function parseBlindVerdict(rawText) {
       openIssues: [],
       evidence: "",
       comment: "Verified against objective deliverables.",
+      claimedPass: true,
+      evidenceDemoted: false,
       gaps: "",
     };
   }
@@ -363,13 +526,30 @@ export function parseBlindVerdict(rawText) {
   if (verdictMatches.length > 0) {
     const finalTag = verdictMatches.at(-1)[1].toUpperCase();
     if (finalTag === "PASS") {
+      const ev = evaluatePassEvidence(text);
+      if (strictEvidence && !ev.ok) {
+        const reason = "Strict Blind-Verdict Evidence Gate rejected VERDICT: PASS without concrete verification evidence (require Checks Executed: or >= 25 chars citing verified files/numbers/checks).";
+        return {
+          status: VERDICT.REWORK,
+          closure: CLOSURE.UNCLOSED,
+          undecidableReason: null,
+          openIssues: [reason],
+          evidence: ev.evidence,
+          comment: reason,
+          claimedPass: true,
+          evidenceDemoted: true,
+          gaps: `VERDICT: REWORK\n1. [EVIDENCE GATE] ${reason}`,
+        };
+      }
       return {
         status: VERDICT.PASS,
         closure: CLOSURE.CLOSED,
         undecidableReason: null,
         openIssues: [],
-        evidence: text.slice(0, 400),
+        evidence: ev.evidence || text.slice(0, 400),
         comment: "PMD Independent Blind Audit passed.",
+        claimedPass: true,
+        evidenceDemoted: false,
         gaps: "",
       };
     }
@@ -381,6 +561,8 @@ export function parseBlindVerdict(rawText) {
         openIssues: [text.slice(0, 300)],
         evidence: "",
         comment: text.slice(0, 400),
+        claimedPass: false,
+        evidenceDemoted: false,
         gaps: text,
       };
     }
@@ -391,6 +573,8 @@ export function parseBlindVerdict(rawText) {
       openIssues: extractBulletIssues(text),
       evidence: "",
       comment: text.slice(0, 400),
+      claimedPass: false,
+      evidenceDemoted: false,
       gaps: text,
     };
   }
@@ -402,6 +586,8 @@ export function parseBlindVerdict(rawText) {
     openIssues: extractBulletIssues(text),
     evidence: "",
     comment: text.slice(0, 400),
+    claimedPass: false,
+    evidenceDemoted: false,
     gaps: text,
   };
 }
@@ -414,11 +600,12 @@ function extractBulletIssues(text) {
 
 /**
  * Hard Anti-Fake-Closure Gate (ported from governance.cjs normalizeReviewVerdict).
- * Objective machine hard failures ALWAYS override optimistic LLM PASS verdicts!
+ * Objective machine hard failures ALWAYS override optimistic LLM PASS verdicts (including bare-PASS attempts)!
  */
 export function enforceMachineHardGate(verdict, machineAudit) {
   const hardFailures = Array.isArray(machineAudit?.hardFailures) ? machineAudit.hardFailures : [];
-  if (verdict.status === VERDICT.PASS && hardFailures.length > 0) {
+  const claimedPass = verdict.status === VERDICT.PASS || Boolean(verdict.claimedPass);
+  if (claimedPass && hardFailures.length > 0) {
     return {
       ...verdict,
       status: VERDICT.REWORK,
@@ -866,8 +1053,9 @@ export function computeStageDeadline(session, stage, opts = {}) {
 
 /** Format a compact DSH Token Ledger + Rework Cost summary line for run logs. */
 export function formatLedgerSummary(session, dshState = null) {
-  const { calls, inputTokens, outputTokens, cacheReadTokens, byPhase } = session.ledger;
+  const { calls, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens = 0, byPhase } = session.ledger;
   const cacheRate = inputTokens > 0 ? `${((cacheReadTokens / inputTokens) * 100).toFixed(1)}%` : "0%";
+  const cacheWritePart = cacheCreationTokens > 0 ? ` cacheWrite=${cacheCreationTokens}` : "";
   const phases = Object.entries(byPhase)
     .map(([k, v]) => `${k}:${v.calls}c/${Math.round(v.inputTokens / 1000)}k-in/${Math.round(v.outputTokens / 1000)}k-out`)
     .join(" | ");
@@ -880,5 +1068,5 @@ export function formatLedgerSummary(session, dshState = null) {
     const spilled = dshState.spilledFiles.length;
     extra = ` rework=${rc.reworkPct}% locked=${locked} wal=${walCnt} spilled=${spilled} disagreements=${dis}`;
   }
-  return `[DSH-Ledger] elapsed=${Math.round(session.elapsedSeconds())}s calls=${calls} in=${inputTokens} out=${outputTokens} cache=${cacheReadTokens} (${cacheRate})${extra} [${phases}]`;
+  return `[DSH-Ledger] elapsed=${Math.round(session.elapsedSeconds())}s calls=${calls} in=${inputTokens} out=${outputTokens} cache=${cacheReadTokens} (${cacheRate})${cacheWritePart}${extra} [${phases}]`;
 }

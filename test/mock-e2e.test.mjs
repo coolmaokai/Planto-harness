@@ -5,11 +5,12 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { WebSocket } from "ws";
 
 import { startServer } from "../serve.mjs";
-import { LlmClient } from "../src/llm-client.mjs";
-import { isAllowedMcpUrl, requiredText } from "../src/protocol.mjs";
+import { ContextFullError, LlmClient, isUpstreamTimeoutFailure } from "../src/llm-client.mjs";
+import { Session, isAllowedMcpUrl, requiredText } from "../src/protocol.mjs";
 import {
   CLOSURE,
   VERDICT,
@@ -18,6 +19,8 @@ import {
   compactMessagesProgressive,
   compactMessagesProgressiveAsync,
   computeStageDeadline,
+  enforceMachineHardGate,
+  formatLedgerSummary,
   freezeEngineeringContract,
   nextHigherEffort,
   parseBlindVerdict,
@@ -25,19 +28,29 @@ import {
   resolveSpecialistDag,
 } from "../src/dsh-governance.mjs";
 import { McpServerClient, isMutatingMcpTool, isReadOnlyMcpTool } from "../src/mcp-client.mjs";
-import { mergeFinalSummary } from "../src/orchestrator.mjs";
 import {
+  collapseArtificialSpecialistSplits,
+  isUpstreamTimeoutOr5xxError,
+  mergeFinalSummary,
+  probeDeliverableSignature,
+  probeFilesSha256,
+} from "../src/orchestrator.mjs";
+import {
+  CREDENTIAL_RE,
   DSH_BLACKBOARD_PATH,
   DSH_HANDOFF_PATH,
   DSH_LEDGER_PATH,
   DSH_TOOL_CACHE_DIR,
   DshOfficeState,
+  sha256Buf,
 } from "../src/dsh-state.mjs";
 import {
   buildMachineAuditPython,
   buildWorkspaceInventoryPython,
   collectCandidatePaths,
   compileContractMachineChecks,
+  runMachineDeliverableAudit,
+  runWorkspaceInventoryScan,
 } from "../src/engineering-checks.mjs";
 import { generateComparisonReport, generateReport, parseDevSetYaml } from "../scripts/report-charts.mjs";
 
@@ -187,7 +200,13 @@ async function runMockEvaluator({ port, task, files = {}, onExec, onHttp, onConn
 }
 
 test("Unit: governance verdict parser, MCP URL guard, and protocol text validator", () => {
-  assert.equal(parseBlindVerdict("PASS").status, VERDICT.PASS);
+  // v1.0.0 Strict Blind-Verdict Evidence Gate rejects bare PASS without concrete verification evidence
+  const barePass = parseBlindVerdict("PASS");
+  assert.equal(barePass.status, VERDICT.REWORK);
+  assert.equal(barePass.closure, CLOSURE.UNCLOSED);
+  assert.equal(barePass.claimedPass, true);
+  assert.equal(barePass.evidenceDemoted, true);
+  assert.equal(parseBlindVerdict("PASS", { strictEvidence: false }).status, VERDICT.PASS);
   assert.equal(
     parseBlindVerdict("Audited all files. Zero [HARD CONSTRAINT] issues.\n\nVERDICT: PASS").status,
     VERDICT.PASS,
@@ -596,7 +615,9 @@ test("E2E 7: Zero-Token Machine Hard-Gate overrides optimistic LLM PASS when del
     }
     if (sys.includes("Independent PMD Quality Director")) {
       // Simulate an overly optimistic LLM verifier that says PASS even when Machine Preflight found a syntax error!
-      return sendSse(res, { content: "VERDICT: PASS" });
+      return sendSse(res, {
+        content: "Checks Executed:\n- Reviewed /app/solution.py structure and syntax checks.\nVERDICT: PASS",
+      });
     }
     const lastText = msgText(body.messages.at(-1));
     if (lastText.includes("enforced by DSH Machine Hard-Gate")) {
@@ -664,12 +685,38 @@ test("Unit: candidate path extraction + Kaggle Writeup SVG/Markdown chart genera
   assert.ok(paths.includes("/app/out/calc.xlsx"));
   assert.equal(paths.some((p) => p.includes("example.com")), false);
 
-  const realDevSet = path.resolve("../ple/eval/dev_set.yaml");
-  const devMap = parseDevSetYaml(fs.readFileSync(realDevSet, "utf8"));
-  assert.equal(devMap.size, 29, "should parse all 29 official PLE dev tasks");
-
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-ple-report-"));
   try {
+    const inlineDevSetYaml = `tasks:
+- id: wind-diaphragm-shear
+  title: Roof diaphragm shears and shear-wall loads for wind
+  domain: Structural engineering
+  grading: checks
+- id: data-hall-mep-routing
+  title: Clash-free MEP routing through a data hall
+  domain: Mechanical engineering
+  grading: checks
+- id: foundation-strategy
+  title: Spread footings or aggregate piers for six data-campus building pads
+  domain: Civil engineering
+  grading: checks-judge
+- id: lv-cable-sizing
+  title: Low-voltage wire schedule with voltage drop and duct-bank ampacity
+  domain: Electrical engineering
+  grading: checks-judge
+`;
+    const inlineDevSetPath = path.join(tmpDir, "dev_set.fixture.yaml");
+    fs.writeFileSync(inlineDevSetPath, inlineDevSetYaml, "utf8");
+    const inlineDevMap = parseDevSetYaml(inlineDevSetYaml);
+    assert.equal(inlineDevMap.size, 4, "inline fixture YAML must parse cleanly on any blank GitHub clone");
+
+    const realDevSet = path.resolve("../ple/eval/dev_set.yaml");
+    const useDevSetPath = fs.existsSync(realDevSet) ? realDevSet : inlineDevSetPath;
+    if (fs.existsSync(realDevSet)) {
+      const devMap = parseDevSetYaml(fs.readFileSync(realDevSet, "utf8"));
+      assert.equal(devMap.size, 29, "should parse all 29 official PLE dev tasks when sibling ple repo exists");
+    }
+
     const fakeResults = {
       submission: "planto",
       model: "google-cloud/claude-opus-5-5",
@@ -684,7 +731,7 @@ test("Unit: candidate path extraction + Kaggle Writeup SVG/Markdown chart genera
     };
     const resFile = path.join(tmpDir, "results.json");
     fs.writeFileSync(resFile, JSON.stringify(fakeResults), "utf8");
-    const out = generateReport({ resultsPath: resFile, devSetPath: realDevSet, outDir: path.join(tmpDir, "charts") });
+    const out = generateReport({ resultsPath: resFile, devSetPath: useDevSetPath, outDir: path.join(tmpDir, "charts") });
     const scoreSvg = fs.readFileSync(out.scoreSvgPath, "utf8");
     const failSvg = fs.readFileSync(out.failSvgPath, "utf8");
     const md = fs.readFileSync(out.mdPath, "utf8");
@@ -706,7 +753,7 @@ test("Unit: candidate path extraction + Kaggle Writeup SVG/Markdown chart genera
     fs.writeFileSync(resFileB, JSON.stringify(fakeResultsB), "utf8");
     const cmp = generateComparisonReport({
       resultsPaths: [resFile, resFileB],
-      devSetPath: realDevSet,
+      devSetPath: useDevSetPath,
       outDir: path.join(tmpDir, "cmp"),
     });
     const cmpSvg = fs.readFileSync(cmp.svgPath, "utf8");
@@ -859,7 +906,9 @@ test("E2E 9: Programmatic Fast-Reject saves 100% LLM review tokens on broken del
     }
     if (sys.includes("Independent PMD Quality Director")) {
       verifierCalls += 1;
-      return sendSse(res, { content: "VERDICT: PASS" });
+      return sendSse(res, {
+        content: "Checks Executed:\n- Verified /app/calc.py syntax passes and computes x = 42 cleanly.\nVERDICT: PASS",
+      });
     }
     const lastText = msgText(body.messages.at(-1));
     if (lastText.includes("fast-rejected by DSH Programmatic QA")) {
@@ -940,7 +989,9 @@ test("E2E 10: Multi-Specialist DAG (solver -> reporter) + Upstream Write Soverei
       });
     }
     if (sys.includes("Independent PMD Quality Director")) {
-      return sendSse(res, { content: "VERDICT: PASS" });
+      return sendSse(res, {
+        content: "Checks Executed:\n- Independently verified /app/forces.json (120.5 kips) and /app/memo.md cross-consistency.\nVERDICT: PASS",
+      });
     }
     // Specialist 1: Structural Analyst
     if (sys.includes("Structural Analyst")) {
@@ -1021,7 +1072,9 @@ test("E2E 11: Pre-Write WAL + Automatic CAS G=1 Regression Rollback restores ver
       if (verifierRound === 1) {
         return sendSse(res, { content: "VERDICT: REWORK\n1. [OPTIMIZATION] Try reducing beam weight while keeping syntax valid." });
       }
-      return sendSse(res, { content: "VERDICT: PASS" });
+      return sendSse(res, {
+        content: "Checks Executed:\n- Verified restored G=1 /app/design.py compiles cleanly with VALID_G1 = True.\nVERDICT: PASS",
+      });
     }
     const lastText = msgText(body.messages.at(-1));
     if (lastText.includes("[OPTIMIZATION]")) {
@@ -1141,7 +1194,9 @@ test("E2E 12: Architect hitting maxTurns always gets a forced tool-free final sy
       return sendSse(res, { toolCalls: [{ name: "read_file", args: { path: "/app/spec.txt" } }] });
     }
     if (sys.includes("Independent PMD Quality Director")) {
-      return sendSse(res, { content: "VERDICT: PASS" });
+      return sendSse(res, {
+        content: "Checks Executed:\n- Verified /app/out.txt satisfies MUST_PASS_ALL constraint.\nVERDICT: PASS",
+      });
     }
     if (msgText(body.messages[1]).includes("MUST_PASS_ALL")) {
       workerSawContract = true;
@@ -1306,7 +1361,9 @@ test("E2E 14: Transient empty reply preserves working memory (no Tier-3 amnesia)
       return sendSse(res, { content: "1. Deliverables: /app/out.txt" });
     }
     if (sys.includes("Independent PMD Quality Director")) {
-      return sendSse(res, { content: "VERDICT: PASS" });
+      return sendSse(res, {
+        content: "Checks Executed:\n- Verified /app/out.txt retains KEY_FACT_9981 cleanly.\nVERDICT: PASS",
+      });
     }
     workerTurn += 1;
     if (workerTurn === 1) {
@@ -1368,7 +1425,9 @@ test("E2E 15: Smart Multi-Specialist DAG Guard collapses artificial /tmp/ interm
       });
     }
     if (sys.includes("Independent PMD Quality Director")) {
-      return sendSse(res, { content: "VERDICT: PASS" });
+      return sendSse(res, {
+        content: "Checks Executed:\n- Verified /app/output/submission.zip exists and matches frozen contract.\nVERDICT: PASS",
+      });
     }
     if (body.messages.length === 2) {
       return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/output/submission.zip", content: "PK_VALID_CONTENT_1234567890" } }] });
@@ -1508,7 +1567,9 @@ test("E2E 17: Single-Turn Batch Guard spills oversized parallel read_file burst 
       return sendSse(res, { content: "1. Deliverables: /app/out.txt" });
     }
     if (sys.includes("Independent PMD Quality Director")) {
-      return sendSse(res, { content: "VERDICT: PASS" });
+      return sendSse(res, {
+        content: "Checks Executed:\n- Verified /app/out.txt contains BATCH_GUARD_OK cleanly.\nVERDICT: PASS",
+      });
     }
     workerTurn += 1;
     if (workerTurn === 1) {
@@ -1885,4 +1946,715 @@ test("v0.9.1 buildMachineAuditPython embeds zero-token IFC BVH solid-collision &
   assert.match(script, /clash_collision_many\(geom_prods, geom_prods, allow_touching=False\)/);
   assert.match(script, /bvh_hard_clashes/);
   assert.match(script, /bvh_wall_flush_touches/);
+});
+
+// ============================================================================
+// v1.0.0 Tests — DSH Office v1.9.3 Full Parity & Universal PLE Failure Fixes
+// ============================================================================
+
+test("v1.0.0 Unit: Strict Blind-Verdict Evidence Gate rejects bare PASS, blank-evidence JSON & non-empty openIssues JSON", () => {
+  // Bare PASS and bare VERDICT: PASS without concrete evidence must demote to REWORK
+  for (const raw of ["PASS", "VERDICT: PASS", "VERDICT: PASS\nLooks good."]) {
+    const v = parseBlindVerdict(raw);
+    assert.equal(v.status, VERDICT.REWORK, `expected REWORK for ${JSON.stringify(raw)}`);
+    assert.equal(v.closure, CLOSURE.UNCLOSED);
+    assert.equal(v.claimedPass, true);
+    assert.equal(v.evidenceDemoted, true);
+  }
+
+  // JSON closed with blank evidence -> demoted to REWORK
+  const blankEv = parseBlindVerdict(JSON.stringify({ closure: "closed", pass: true, evidence: "   ", openIssues: [] }));
+  assert.equal(blankEv.status, VERDICT.REWORK);
+  assert.equal(blankEv.closure, CLOSURE.UNCLOSED);
+  assert.equal(blankEv.evidenceDemoted, true);
+
+  // JSON closed with non-empty openIssues -> demoted to REWORK
+  const openIss = parseBlindVerdict(JSON.stringify({
+    closure: "closed",
+    pass: true,
+    evidence: "Verified /app/report.md",
+    openIssues: ["Missing tie-down calculation on Line C"],
+  }));
+  assert.equal(openIss.status, VERDICT.REWORK);
+  assert.equal(openIss.closure, CLOSURE.UNCLOSED);
+  assert.equal(openIss.evidenceDemoted, true);
+
+  // JSON closed with pass=false -> demoted to REWORK
+  const contra = parseBlindVerdict(JSON.stringify({
+    closure: "closed",
+    pass: false,
+    evidence: "Checked /app/report.md",
+    openIssues: [],
+  }));
+  assert.equal(contra.status, VERDICT.REWORK);
+  assert.equal(contra.evidenceDemoted, true);
+
+  // Valid JSON closed with concrete evidence & empty openIssues -> PASS
+  const validJson = parseBlindVerdict(JSON.stringify({
+    closure: "closed",
+    pass: true,
+    evidence: "Independently recomputed /app/out.xlsx: max D/C = 0.84 <= 0.90",
+    openIssues: [],
+  }));
+  assert.equal(validJson.status, VERDICT.PASS);
+  assert.equal(validJson.closure, CLOSURE.CLOSED);
+  assert.equal(validJson.evidenceDemoted, false);
+
+  // Valid text PASS with Checks Executed: -> PASS
+  const validText = parseBlindVerdict("Checks Executed:\n- Recomputed /app/out.xlsx D/C=0.84.\nVERDICT: PASS");
+  assert.equal(validText.status, VERDICT.PASS);
+  assert.equal(validText.closure, CLOSURE.CLOSED);
+
+  // enforceMachineHardGate still attributes overriddenPass=true even when raw LLM verdict was bare PASS
+  const overridden = enforceMachineHardGate(parseBlindVerdict("PASS"), {
+    hardFailures: ["/app/calc.py: Python syntax error"],
+  });
+  assert.equal(overridden.status, VERDICT.REWORK);
+  assert.equal(overridden.overriddenPass, true);
+  assert.equal(overridden.hardBlocked, true);
+});
+
+test("v1.0.0 Unit: resolveSpecialistDag serializes duplicate deliverables, surgically breaks cycles & collapseArtificialSpecialistSplits merges tasks", () => {
+  // Duplicate deliverable across two parallel nodes must be serialized (s2 waits for s1)
+  const dupDag = resolveSpecialistDag([
+    { id: "s1", name: "Analyst", deliverable: "/app/output/model.xlsx", task: "Build base workbook", after: [] },
+    { id: "s2", name: "Refiner", deliverable: "/app/output/model.xlsx", task: "Add sensitivity tab", after: [] },
+  ]);
+  assert.equal(dupDag.length, 2);
+  assert.deepEqual(dupDag[0].deps, []);
+  assert.deepEqual(dupDag[1].deps, ["s1"], "duplicate deliverable writers must be serialized to prevent concurrent clobber");
+
+  // Overlapping secondary deliverable gets deduplicated while preserving distinct primary deliverable
+  const overlapSec = resolveSpecialistDag([
+    { id: "a", name: "A", deliverables: ["/app/calc.xlsx"], after: [] },
+    { id: "b", name: "B", deliverables: ["/app/report.md", "/app/calc.xlsx"], after: [] },
+  ]);
+  assert.deepEqual(overlapSec[1].deliverables, ["/app/report.md"]);
+  assert.ok(overlapSec[1].deps.includes("a"));
+
+  // Surgical cycle breaking: a <-> b cycle is broken while valid non-cyclic edge c -> b is PRESERVED!
+  const partialCycle = resolveSpecialistDag([
+    { id: "a", name: "A", deliverable: "/app/a.txt", after: ["b"] },
+    { id: "b", name: "B", deliverable: "/app/b.txt", after: ["a"] },
+    { id: "c", name: "C", deliverable: "/app/c.txt", after: ["b"] },
+  ]);
+  assert.deepEqual(partialCycle[0].deps, []);
+  assert.deepEqual(partialCycle[1].deps, []);
+  assert.deepEqual(partialCycle[2].deps, ["b"], "valid non-cyclic downstream dep must be preserved when breaking cyclic SCC");
+
+  // collapseArtificialSpecialistSplits merges task descriptions when collapsing /tmp/ splits
+  const collapsed = collapseArtificialSpecialistSplits(
+    [
+      { id: "s1", name: "Solver", title: "FEA", deliverable: "/tmp/stage/forces.json", task: "Run finite-element solver", deliverables: ["/tmp/stage/forces.json"] },
+      { id: "s2", name: "Packager", title: "Docs", deliverable: "/app/output/submission.zip", task: "Package final zip archive", deliverables: ["/app/output/submission.zip"] },
+    ],
+    { workdir: "/app", contractDeliverables: ["/app/output/submission.zip"], multiSpecialistEnabled: true },
+  );
+  assert.equal(collapsed.length, 1);
+  assert.match(collapsed[0].task, /Run finite-element solver/);
+  assert.match(collapsed[0].task, /Package final zip archive/);
+});
+
+test("v1.0.0 Unit: classifyTaskComplexity disambiguates read-only input filenames from requested output deliverables", () => {
+  const singleOut = classifyTaskComplexity(
+    "Read boring_log.pdf, site_plan.dxf, and load_table.xlsx and write /app/output/memo.md.",
+  );
+  assert.deepEqual(singleOut.detectedFiles, ["memo.md"], "input files after 'Read' must NOT be treated as deliverables");
+  assert.equal(singleOut.suggestMultiSpecialist, false);
+
+  const transformSingle = classifyTaskComplexity("Convert raw_input.csv into final_schedule.xlsx.");
+  assert.deepEqual(transformSingle.detectedFiles, ["final_schedule.xlsx"]);
+  assert.equal(transformSingle.suggestMultiSpecialist, false);
+
+  const trueMulti = classifyTaskComplexity(
+    "From /app/inputs/raw_data.csv and spec.pdf, generate /app/output/calc.xlsx and /app/output/report.docx.",
+  );
+  assert.deepEqual(trueMulti.detectedFiles, ["calc.xlsx", "report.docx"]);
+  assert.equal(trueMulti.suggestMultiSpecialist, true);
+});
+
+test("v1.0.0 Unit: expanded CREDENTIAL_RE, brokerWriteFile expectedHash ESTALE lock & recordNodeCheckpoint superseded SHA-256 guard", async () => {
+  // Expanded CREDENTIAL_RE blocks secrets/keys/env/ssh/aws
+  for (const secretPath of [
+    "/app/.env",
+    "/app/.env.production",
+    "/app/local.env",
+    "/app/.ssh/id_rsa",
+    "/app/.aws/credentials",
+    "/app/certs/server.pem",
+    "/app/private.key",
+    "/app/.npmrc",
+    "/app/.git-credentials",
+  ]) {
+    assert.equal(CREDENTIAL_RE.test(secretPath), true, `expected CREDENTIAL_RE to block ${secretPath}`);
+  }
+  assert.equal(CREDENTIAL_RE.test("/app/output/report.md"), false);
+
+  // Mock session for brokerWriteFile expectedHash & recordNodeCheckpoint superseded checks
+  const memFs = new Map([["/app/output/calc.txt", Buffer.from("v1_content", "utf8")]]);
+  const fakeSession = {
+    id: "unit-state",
+    workdir: "/app",
+    abort: new AbortController(),
+    readFile: async (p) => {
+      if (!memFs.has(p)) throw new Error(`ENOENT: ${p}`);
+      const bytes = memFs.get(p);
+      return { bytes, size: bytes.length, truncated: false };
+    },
+    writeFile: async (p, content, append = false) => {
+      const chunk = Buffer.isBuffer(content) ? content : Buffer.from(String(content), "utf8");
+      const next = append && memFs.has(p) ? Buffer.concat([memFs.get(p), chunk]) : chunk;
+      memFs.set(p, next);
+      return next.length;
+    },
+  };
+  const dsh = new DshOfficeState(fakeSession, { persistToTask: true });
+  await dsh.initProjectLedger({
+    title: "Unit",
+    goal: "Check ESTALE & superseded",
+    specialists: [{ id: "spec_1", name: "Eng", title: "PE", deliverable: "/app/output/calc.txt", deps: [] }],
+  });
+
+  const v1Hash = sha256Buf(Buffer.from("v1_content", "utf8"));
+  // Stale expectedHash must be rejected with ESTALE without mutating file
+  const staleRes = await dsh.brokerWriteFile({
+    filePath: "/app/output/calc.txt",
+    content: "should_not_write",
+    expectedHash: "0".repeat(64),
+  });
+  assert.equal(staleRes.ok, false);
+  assert.equal(staleRes.code, "ESTALE");
+  assert.equal(staleRes.actualHash, v1Hash);
+  assert.equal(memFs.get("/app/output/calc.txt").toString("utf8"), "v1_content");
+  assert.ok(dsh.audit.some((a) => a.kind === "stale_write_rejected" && a.code === "ESTALE"));
+
+  // Matching expectedHash succeeds and returns new sha256
+  const okRes = await dsh.brokerWriteFile({
+    filePath: "/app/output/calc.txt",
+    content: "v2_content",
+    expectedHash: v1Hash,
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.sha256, sha256Buf(Buffer.from("v2_content", "utf8")));
+
+  // recordNodeCheckpoint anti-stale superseded check: expectedSha !== postReviewSha256 forces unclosed + not locked
+  const rec = await dsh.recordNodeCheckpoint({
+    id: "spec_1",
+    name: "Eng",
+    title: "PE",
+    deliverable: "/app/output/calc.txt",
+    round: 1,
+    closure: CLOSURE.CLOSED,
+    approved: true,
+    deliverableSha256: v1Hash,
+    postReviewSha256: okRes.sha256,
+    reviewEvidence: "Verified v1",
+  });
+  assert.equal(rec.state.superseded, true);
+  assert.equal(rec.state.closure, CLOSURE.UNCLOSED);
+  assert.equal(rec.state.approved, false);
+  assert.equal(Object.keys(dsh.getLockedFiles()).length, 0, "superseded deliverable must NOT be locked");
+  assert.match(dsh.renderHandoffMarkdown(), /\[SUPERSEDED\]/);
+});
+
+test("v1.0.0 Unit: engineering-checks compiles xlsx_cell & cross_file_total, surfaces warnings/evidence, and supports spill-backed Stage 0.5 inventory", async () => {
+  const checks = compileContractMachineChecks([
+    { type: "xlsx_cell", deliverable: "/app/quote.xlsx", sheet: "Summary", cell: "C10", expected: 12500, tolerance: 0.01 },
+    { type: "cross_file_total", files: ["/app/quote.xlsx", "/app/memo.docx"], expected: 12500, tolerance: 1.0 },
+  ]);
+  assert.equal(checks.length, 2);
+  assert.equal(checks[0].kind, "xlsx_cell");
+  assert.equal(checks[0].cell, "C10");
+  assert.equal(checks[1].kind, "cross_file_total");
+
+  const auditPy = buildMachineAuditPython(["/app/quote.xlsx", "/app/package.zip", "/app/spec.md", "/app/register.csv"], "/app", checks, []);
+  assert.match(auditPy, /audit_delivery_set/);
+  assert.match(auditPy, /check_pptx/);
+  assert.match(auditPy, /check_ooxml_package/);
+  assert.match(auditPy, /reference_hygiene/);
+  assert.match(auditPy, /register_audit/);
+  assert.match(auditPy, /xlsx_cell/);
+  assert.match(auditPy, /cross_file_total/);
+
+  const invPy = buildWorkspaceInventoryPython("/app");
+  assert.match(invPy, /source-inventory\.json/);
+  assert.match(invPy, /50000/);
+
+  // runMachineDeliverableAudit forwards structured warnings & evidence
+  const mockSession = {
+    workdir: "/app",
+    exec: async (cmd) => {
+      if (cmd.includes("__DSH_AUDIT_EOF__")) {
+        return {
+          exit_code: 0,
+          output: JSON.stringify({
+            workdir: "/app",
+            audited: [{ path: "/app/quote.xlsx", exists: true, kind: "file", size_bytes: 4096, sha256: "d".repeat(64), issues: [] }],
+            hard_failures: [],
+            warnings: ["quote.xlsx: Summary!D12 not recalculated (unsupported function VLOOKUP)"],
+            evidence: [{ kind: "quote_total", file: "/app/quote.xlsx", location: "Summary!C10", expected: 12500, actual: 12500, pass: true, detail: "SUM = 12500" }],
+          }),
+          truncated: false,
+          timed_out: false,
+        };
+      }
+      if (cmd.includes("__DSH_INV_EOF__")) {
+        return {
+          exit_code: 0,
+          output: JSON.stringify({
+            workdir: "/app",
+            total_files: 210,
+            truncated: false,
+            budget_exceeded: false,
+            spilled_to: "/tmp/.dsh-office/tool-cache/source-inventory.json",
+            ext_counts: { ".pdf": 210 },
+            files: Array.from({ length: 165 }, (_, i) => ({ rel: `doc_${i}.pdf`, abs: `/app/doc_${i}.pdf`, bytes: 1024, ext: ".pdf" })),
+          }),
+          truncated: false,
+          timed_out: false,
+        };
+      }
+      return { exit_code: 0, output: "", truncated: false, timed_out: false };
+    },
+  };
+
+  const auditRes = await runMachineDeliverableAudit(mockSession, { contractDeliverables: ["/app/quote.xlsx"], compiledChecks: checks });
+  assert.equal(auditRes.ran, true);
+  assert.equal(auditRes.warnings.length, 1);
+  assert.match(auditRes.warnings[0], /VLOOKUP/);
+  assert.equal(auditRes.evidence.length, 1);
+  assert.equal(auditRes.evidence[0].location, "Summary!C10");
+
+  const invRes = await runWorkspaceInventoryScan(mockSession);
+  assert.equal(invRes.ran, true);
+  assert.equal(invRes.totalFiles, 210);
+  assert.equal(invRes.spilledTo, "/tmp/.dsh-office/tool-cache/source-inventory.json");
+  assert.match(invRes.reportText, /source-inventory\.json/);
+
+  // On Linux/WSL environments with real python3 installed, verify the generated Python scripts compile & execute live
+  const pyProbe = spawnSync("python3", ["-c", "import sys; print(sys.version_info[0])"], { encoding: "utf8", timeout: 3000 });
+  if (pyProbe.status === 0 && String(pyProbe.stdout || "").trim() === "3") {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-py-check-"));
+    try {
+      const specMd = path.join(tmpDir, "spec.md");
+      fs.writeFileSync(specMd, "# Spec\n\n## References\n- ASCE 7-22\n- ACI 318-19\n\n## Body\nOnly ASCE 7-22 is cited here. Total: $500.00\n", "utf8");
+      const regCsv = path.join(tmpDir, "constraint_register.csv");
+      fs.writeFileSync(regCsv, "id,category,citation,status\nR1,Strength,ASCE 7-22,Pass\nR2,Drift,,Pass\n", "utf8");
+      const livePy = buildMachineAuditPython([specMd, regCsv], tmpDir, [], []);
+      const pyCode = livePy.replace(/^python3 - <<'__DSH_AUDIT_EOF__'\n/, "").replace(/\n__DSH_AUDIT_EOF__$/, "");
+      const execRes = spawnSync("python3", ["-c", pyCode], { encoding: "utf8", timeout: 10_000 });
+      assert.equal(execRes.status, 0, `live audit python failed: ${execRes.stderr}`);
+      const parsed = JSON.parse(execRes.stdout);
+      assert.ok(Array.isArray(parsed.warnings) && parsed.warnings.length >= 1, "live linter must flag uncited reference / empty register citation");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("v1.0.0 E2E: True-Disk Pace Controller is NOT fooled by stray /app/notes.txt write + probeDeliverableSignature detects same-size edits", async () => {
+  // Unit check: probeDeliverableSignature includes content sha256 so same-size edits produce different signatures
+  let fileContent = "AAAA";
+  const sigSession = {
+    exec: async () => ({ exit_code: 1, output: "" }),
+    readFile: async () => ({ bytes: Buffer.from(fileContent, "utf8"), size: fileContent.length, truncated: false }),
+  };
+  const sig1 = await probeDeliverableSignature(sigSession, ["/app/output/final.zip"]);
+  fileContent = "BBBB";
+  const sig2 = await probeDeliverableSignature(sigSession, ["/app/output/final.zip"]);
+  assert.notEqual(sig1, sig2, "same-size content change must produce a distinct deliverable signature");
+
+  // E2E check: worker writes stray /app/notes.txt on turn 1, never writes target /app/output/final.zip -> Turn 14 MUST still fire checkpoint!
+  let workerTurn = 0;
+  let sawTurn14Checkpoint = false;
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, {
+        content: `1. Deliverables: /app/output/final.zip\n\`\`\`json\n{"deliverables":["/app/output/final.zip"]}\n\`\`\``,
+      });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      return sendSse(res, {
+        content: "Checks Executed:\n- Verified /app/output/final.zip exists on disk.\nVERDICT: PASS",
+      });
+    }
+    workerTurn += 1;
+    if (workerTurn === 1) {
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/notes.txt", content: "scratch notes" } }] });
+    }
+    if (workerTurn <= 14) {
+      return sendSse(res, { toolCalls: [{ name: "read_file", args: { path: "/app/notes.txt" } }] });
+    }
+    if (workerTurn === 15) {
+      const lastTool = msgText(body.messages.at(-1));
+      sawTurn14Checkpoint = lastTool.includes("DELIVERABLE CHECKPOINT 1/3 - Turn 14");
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/output/final.zip", content: "PK_FINAL_ZIP_DATA_123456" } }] });
+    }
+    return sendSse(res, { content: "Status: done\nDelivered /app/output/final.zip." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-neon", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 1 },
+  });
+
+  try {
+    const { outcome, logs } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Deliver /app/output/final.zip", limits: { agent_timeout_sec: 21600 } },
+      onExec: (cmd) => {
+        if (cmd.includes("DSH_SIG|")) return { exit_code: 1, output: "" }; // use protocol readFile fallback
+        return { exit_code: 0, output: "", truncated: false, timed_out: false };
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(sawTurn14Checkpoint, true, "stray /app/notes.txt write must NOT disable Turn-14 True-Disk Deliverable Checkpoint");
+    assert.ok(logs.some((l) => l.includes("injected DSH DELIVERABLE CHECKPOINT 1/3 at turn 14")));
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("v1.0.0 E2E: Lossless single-tool spill (>24 KB), read_file start_line/end_line slicing & PMD warnings/evidence injection", async () => {
+  let sawSpillHint = false;
+  let sawSlicedLines = false;
+  let pmdSawWarningsBlock = false;
+  let workerTurn = 0;
+
+  const mockLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, { content: `1. Deliverables: /app/out.md\n\`\`\`json\n{"deliverables":["/app/out.md"]}\n\`\`\`` });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      const u1 = msgText(body.messages[1]);
+      if (u1.includes("Machine Preflight Warnings & Unverified Formula/Audit Evidence") && u1.includes("VLOOKUP") && u1.includes("Summary!C10")) {
+        pmdSawWarningsBlock = true;
+      }
+      return sendSse(res, {
+        content: "Checks Executed:\n- Audited /app/out.md and verified all preflight warnings.\nVERDICT: PASS",
+      });
+    }
+    workerTurn += 1;
+    if (workerTurn === 1) {
+      return sendSse(res, { toolCalls: [{ name: "bash", args: { command: "dump_big_log" } }] });
+    }
+    if (workerTurn === 2) {
+      const lastTool = msgText(body.messages.at(-1));
+      sawSpillHint = lastTool.includes("/tmp/.dsh-office/tool-cache/") && lastTool.includes("start_line/end_line");
+      return sendSse(res, { toolCalls: [{ name: "read_file", args: { path: "/app/lines.txt", start_line: 3, end_line: 5 } }] });
+    }
+    if (workerTurn === 3) {
+      const lastTool = msgText(body.messages.at(-1));
+      sawSlicedLines = lastTool.includes("3: LINE_THREE") && lastTool.includes("5: LINE_FIVE") && !lastTool.includes("1: LINE_ONE") && lastTool.includes("[Lines 3-5 of 7]");
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/out.md", content: "# Verified Output\nLINE_THREE..LINE_FIVE ok." } }] });
+    }
+    return sendSse(res, { content: "Status: done\nDelivered /app/out.md." });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-neon", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 1 },
+  });
+
+  try {
+    const bigLog = "HEADER\n" + "LOG_ROW_PAYLOAD_1234567890\n".repeat(1200) + "FOOTER";
+    const { outcome, vfs } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Inspect log & /app/lines.txt and write /app/out.md", limits: { agent_timeout_sec: 21600 } },
+      files: { "/app/lines.txt": "LINE_ONE\nLINE_TWO\nLINE_THREE\nLINE_FOUR\nLINE_FIVE\nLINE_SIX\nLINE_SEVEN" },
+      onExec: (cmd, memFs) => {
+        if (cmd === "dump_big_log") return { exit_code: 0, output: bigLog, truncated: false, timed_out: false };
+        if (cmd.includes("__DSH_AUDIT_EOF__")) {
+          const content = memFs.get("/app/out.md") || Buffer.alloc(0);
+          return {
+            exit_code: 0,
+            output: JSON.stringify({
+              workdir: "/app",
+              audited: [{ path: "/app/out.md", exists: content.length > 0, kind: "file", size_bytes: content.length, sha256: sha256Buf(content), issues: [] }],
+              hard_failures: [],
+              warnings: ["quote.xlsx: Summary!D12 not recalculated (VLOOKUP)"],
+              evidence: [{ kind: "formula", file: "/app/out.md", location: "Summary!C10", expected: 200, actual: 200, pass: true, detail: "=A2*B2 -> 200" }],
+            }),
+            truncated: false,
+            timed_out: false,
+          };
+        }
+        return { exit_code: 1, output: "", truncated: false, timed_out: false };
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(sawSpillHint, true, "single tool output >24KB must spill losslessly to tool-cache with start_line/end_line hint");
+    const spilledKeys = [...vfs.keys()].filter((k) => k.startsWith(`${DSH_TOOL_CACHE_DIR}/`));
+    assert.ok(spilledKeys.length >= 1, "full >24KB single-tool output must be written into /tmp/.dsh-office/tool-cache/");
+    assert.ok(vfs.get(spilledKeys[0]).toString("utf8").includes("FOOTER"));
+    assert.equal(sawSlicedLines, true, "read_file start_line/end_line must return exact 1-based numbered slice");
+    assert.equal(pmdSawWarningsBlock, true, "PMD prompt must include Machine Preflight warnings and evidence");
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("v1.0.0 E2E: DAG Upstream-Unclosed Guard blocks downstream specialist + Post-Review Mid-Review Mutation triggers superseded REWORK", async () => {
+  // Part A: Upstream specialist fails PMD -> downstream specialist MUST be blocked and NEVER invoked
+  let downstreamInvoked = false;
+  const mockDagLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, {
+        content: `1. Deliverables: /app/a.json, /app/b.md\n\`\`\`json\n${JSON.stringify({
+          deliverables: ["/app/a.json", "/app/b.md"],
+          specialists: [
+            { id: "up", name: "Upstream Solver", title: "PE", deliverable: "/app/a.json", task: "Solve A", after: [] },
+            { id: "down", name: "Downstream Writer", title: "PE", deliverable: "/app/b.md", task: "Write B", after: ["up"] },
+          ],
+        })}\n\`\`\``,
+      });
+    }
+    if (sys.includes("Downstream Writer")) {
+      downstreamInvoked = true;
+      return sendSse(res, { content: "Status: done\nShould never run." });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      return sendSse(res, { content: "VERDICT: REWORK\n1. [HARD CONSTRAINT] /app/a.json failed independent check." });
+    }
+    if (body.messages.length === 2) {
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/a.json", content: "{\"ok\":false}" } }] });
+    }
+    return sendSse(res, { content: "Status: done\nDelivered /app/a.json." });
+  });
+
+  const srvA = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "claude-opus-5-5", baseUrl: mockDagLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 1, multiSpecialist: true },
+  });
+
+  try {
+    const { outcome, logs } = await runMockEvaluator({
+      port: srvA.port,
+      task: { instruction: "Compute /app/a.json then write /app/b.md.", limits: { agent_timeout_sec: 21600 } },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(downstreamInvoked, false, "DAG Upstream Guard must block downstream specialist when upstream ended UNCLOSED");
+    assert.ok(logs.some((l) => l.includes("DAG Upstream Guard: blocking downstream specialist down")));
+  } finally {
+    srvA.wss.close();
+    await mockDagLlm.close();
+  }
+
+  // Part B: Deliverable mutates mid-review -> Anti-Stale SHA-256 Guard overrides PASS -> REWORK (superseded)
+  let pmdCall = 0;
+  let mutatedDuringReview = false;
+  let sharedVfs = null;
+  const mockStaleLlm = await startMockLlm((body, _turn, _req, res) => {
+    const sys = msgText(body.messages[0]);
+    if (sys.includes("Lead Engineering Architect")) {
+      return sendSse(res, { content: `1. Deliverables: /app/design.md\n\`\`\`json\n{"deliverables":["/app/design.md"]}\n\`\`\`` });
+    }
+    if (sys.includes("Independent PMD Quality Director")) {
+      pmdCall += 1;
+      if (pmdCall === 1 && sharedVfs && !mutatedDuringReview) {
+        mutatedDuringReview = true;
+        sharedVfs.set("/app/design.md", Buffer.from("# Mutated Mid-Review Content\n", "utf8"));
+      }
+      return sendSse(res, {
+        content: "Checks Executed:\n- Verified /app/design.md constraints and formatting.\nVERDICT: PASS",
+      });
+    }
+    if (body.messages.length === 2) {
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/design.md", content: "# Initial Content\n" } }] });
+    }
+    return sendSse(res, { content: "Status: done\nDelivered /app/design.md cleanly." });
+  });
+
+  const srvB = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-neon", baseUrl: mockStaleLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "pmd", maxReworkRounds: 2 },
+  });
+
+  try {
+    const { outcome, logs } = await runMockEvaluator({
+      port: srvB.port,
+      task: { instruction: "Write /app/design.md", limits: { agent_timeout_sec: 21600 } },
+      onExec: (cmd, memFs) => {
+        sharedVfs = memFs;
+        if (cmd.includes("__DSH_AUDIT_EOF__")) {
+          const buf = memFs.get("/app/design.md") || Buffer.alloc(0);
+          return {
+            exit_code: 0,
+            output: JSON.stringify({
+              workdir: "/app",
+              audited: [{ path: "/app/design.md", exists: buf.length > 0, kind: "file", size_bytes: buf.length, sha256: sha256Buf(buf), issues: [] }],
+              hard_failures: [],
+            }),
+            truncated: false,
+            timed_out: false,
+          };
+        }
+        return { exit_code: 1, output: "", truncated: false, timed_out: false };
+      },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(mutatedDuringReview, true);
+    assert.ok(logs.some((l) => l.includes("Anti-Stale Guard") && l.includes("superseded")), "mid-review file mutation must trigger Anti-Stale Guard");
+    assert.equal(pmdCall, 2, "round 1 superseded PASS must trigger rework and clean round 2 PMD PASS");
+  } finally {
+    srvB.wss.close();
+    await mockStaleLlm.close();
+  }
+});
+
+test("v1.0.0 E2E/Unit: HTTP 413 ContextFull recovery, HTTP 400 stream_options fallback & prompt_cache_hit_tokens / cache_creation_input_tokens accounting", async () => {
+  // Unit check: Session.reportUsage parses prompt_cache_hit_tokens & cache_creation_input_tokens
+  const sentFrames = [];
+  const fakeWs = { OPEN: 1, readyState: 1, send: (s) => sentFrames.push(JSON.parse(s)) };
+  const sess = new Session(fakeWs, { session: "u-cache", instruction: "test", workdir: "/app" });
+  sess.reportUsage("deepseek-r1", { prompt_tokens: 1000, prompt_cache_hit_tokens: 800, completion_tokens: 200 }, "worker");
+  assert.equal(sess.ledger.cacheReadTokens, 800);
+  assert.equal(sess.ledger.inputTokens, 1000);
+  sess.reportUsage("claude-opus-5-5", { input_tokens: 100, cache_read_input_tokens: 400, cache_creation_input_tokens: 250, output_tokens: 50 }, "worker");
+  assert.equal(sess.ledger.cacheReadTokens, 1200);
+  assert.equal(sess.ledger.cacheCreationTokens, 250);
+  assert.equal(sess.ledger.inputTokens, 1750);
+  assert.match(formatLedgerSummary(sess), /cacheWrite=250/);
+
+  // E2E check: Turn 1 rejects stream_options with 400 -> strips & succeeds; Turn 2 returns HTTP 413 -> compacts & succeeds
+  let saw400StreamOpts = false;
+  let saw413 = false;
+  const mockLlm = await startMockLlm((body, turn, _req, res) => {
+    if (turn === 1 && body.stream_options) {
+      saw400StreamOpts = true;
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "unknown field: stream_options is not supported" } }));
+      return;
+    }
+    if (turn === 2) {
+      assert.equal(body.stream_options, undefined, "stream_options must be stripped after 400 fallback");
+      return sendSse(res, {
+        toolCalls: [{ name: "read_file", args: { path: "/app/big.txt" } }],
+        usage: { prompt_tokens: 500, prompt_cache_hit_tokens: 350, completion_tokens: 40 },
+      });
+    }
+    if (turn === 3) {
+      saw413 = true;
+      res.writeHead(413, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "request too large for endpoint" } }));
+      return;
+    }
+    return sendSse(res, {
+      content: "Recovered from stream_options 400 and HTTP 413 cleanly.",
+      usage: { prompt_tokens: 300, prompt_cache_hit_tokens: 200, completion_tokens: 30 },
+    });
+  });
+
+  const srv = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "deepseek-v4", baseUrl: mockLlm.url, apiKey: "dummy", retryWaitsMs: [10] }),
+    solveOpts: { mode: "direct" },
+  });
+
+  try {
+    const { outcome, usages } = await runMockEvaluator({
+      port: srv.port,
+      task: { instruction: "Read /app/big.txt and report." },
+      files: { "/app/big.txt": "Z".repeat(12_000) },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(saw400StreamOpts, true);
+    assert.equal(saw413, true);
+    assert.match(outcome.final_message, /Recovered from stream_options 400 and HTTP 413/);
+    assert.ok(usages.some((u) => u.cache_read_tokens === 350), "prompt_cache_hit_tokens must flow into protocol usage frames");
+  } finally {
+    srv.wss.close();
+    await mockLlm.close();
+  }
+});
+
+test("v1.0.0 E2E: Category F upstream 502/timeout recovery (fresh-prefix compaction recovery + persistent-502 graceful degrade without crashing)", async () => {
+  assert.equal(isUpstreamTimeoutFailure(502, "Bad Gateway"), true);
+  assert.equal(isUpstreamTimeoutOr5xxError(Object.assign(new Error("gateway timeout"), { isUpstreamTimeout: true })), true);
+  assert.equal(isUpstreamTimeoutOr5xxError(new ContextFullError("full")), false);
+
+  // Case 1: Two 502s trigger orchestrator fresh-prefix recovery #1, then Turn 3 succeeds cleanly
+  let reqCount = 0;
+  let sawFreshPrefixRecovery = false;
+  const mockRecoverLlm = await startMockLlm((body, _turn, _req, res) => {
+    reqCount += 1;
+    if (reqCount === 1) {
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/partial.txt", content: "saved_v1" } }] });
+    }
+    if (reqCount === 2 || reqCount === 3) {
+      res.writeHead(502, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Antigravity CLI timed out after 360s" } }));
+      return;
+    }
+    const allText = body.messages.map(msgText).join("\n");
+    sawFreshPrefixRecovery = allText.includes("DSH Session Recovery #1") && allText.includes("DSH Upstream Recovery 1/2");
+    return sendSse(res, { content: "Recovered cleanly after upstream 502 timeout with /app/partial.txt intact." });
+  });
+
+  const srv1 = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-carbon", baseUrl: mockRecoverLlm.url, apiKey: "dummy", retryWaitsMs: [5, 5], maxUpstreamRetries: 2 }),
+    solveOpts: { mode: "direct" },
+  });
+
+  try {
+    const { outcome, vfs, logs } = await runMockEvaluator({
+      port: srv1.port,
+      task: { instruction: "Write /app/partial.txt and finish." },
+    });
+    assert.equal(outcome.type, "done");
+    assert.equal(sawFreshPrefixRecovery, true, "orchestrator must perturb early prefix and inject recovery prompt after 502s");
+    assert.equal(vfs.get("/app/partial.txt")?.toString("utf8"), "saved_v1");
+    assert.ok(logs.some((l) => l.includes("upstream timeout/502 recovery 1/2")));
+  } finally {
+    srv1.wss.close();
+    await mockRecoverLlm.close();
+  }
+
+  // Case 2: Persistent 502s exhaust all recoveries -> MUST return `done` gracefully (never crash with `error`!)
+  let failReq = 0;
+  const mockPersist502Llm = await startMockLlm((_body, _turn, _req, res) => {
+    failReq += 1;
+    if (failReq === 1) {
+      return sendSse(res, { toolCalls: [{ name: "write_file", args: { path: "/app/deliverable.txt", content: "partial_work_preserved" } }] });
+    }
+    res.writeHead(502, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "502 Bad Gateway: upstream CLI timed out" } }));
+  });
+
+  const srv2 = await startServer({
+    port: 0,
+    quiet: true,
+    llmFactory: () => new LlmClient({ model: "gemini-4-carbon", baseUrl: mockPersist502Llm.url, apiKey: "dummy", retryWaitsMs: [5, 5], maxUpstreamRetries: 2 }),
+    solveOpts: { mode: "direct" },
+  });
+
+  try {
+    const { outcome, vfs, logs } = await runMockEvaluator({
+      port: srv2.port,
+      task: { instruction: "Write /app/deliverable.txt and finish." },
+    });
+    assert.equal(outcome.type, "done", "persistent upstream 502 must degrade gracefully to done rather than crashing serve.mjs");
+    assert.match(outcome.final_message, /Graceful Degrade|upstream timeout\/502/i);
+    assert.equal(vfs.get("/app/deliverable.txt")?.toString("utf8"), "partial_work_preserved");
+    assert.ok(logs.some((l) => l.includes("gracefully returning with preserved summary/deliverables")));
+  } finally {
+    srv2.wss.close();
+    await mockPersist502Llm.close();
+  }
 });

@@ -1,22 +1,22 @@
-// DSH Office v1.9.0 Full Headless Hard-Governance Orchestrator for PLE.
+// DSH Office v1.9.3 Full Headless Hard-Governance Orchestrator for PLE.
 // Ports the complete non-UI DSH Office governance engine over PLE WebSocket RPC:
 //   - Direct mode (for short <= 600s smoke/MCP checks): single specialist loop with File Broker + 4-tier spill compaction.
 //   - Full PMD Hard-Governance mode (for real long-horizon PLE tasks):
-//       Stage 0: Connect task MCP servers + initialize DshOfficeState (`/tmp/.dsh-office/`)
+//       Stage 0/0.5: Connect task MCP servers + initialize DshOfficeState (`/tmp/.dsh-office/`) + Dual Workspace/MCP Inventory
 //       Stage 1: Architect (read-only) -> Freeze SHA-256 Engineering Acceptance Contract + Compiled Checks + Optional Specialist DAG
-//       Stage 2: Lease-Based Specialist DAG Scheduler (1-3 specialists with cycle-guarded `after` deps, shared Blackboard,
-//                Disk-Truth Context Anchor, Three-Segment Upstream Handoffs, Role/Path File Broker & Upstream Write Locks)
+//       Stage 2: Lease-Based Specialist DAG Scheduler (1-3 specialists with cycle-guarded `after` deps, strict upstream closure guard,
+//                shared Blackboard, Disk-Truth Context Anchor, Three-Segment Upstream Handoffs, Role/Path File Broker & Upstream Write Locks)
 //       Stage 3/4: Per-Specialist Verification & Rework Loop:
-//                  * Zero-Token Compiled Machine Preflight Audit
+//                  * Zero-Token Compiled Machine Preflight Audit (incl. structured warnings & evidence)
 //                  * Binary-Safe CAS Snapshot + Automatic G=1 Regression Rollback
 //                  * Programmatic-First Fast Review (0-token fast-reject on mechanical failures)
-//                  * Independent PMD Blind Verifier (Veil of Ignorance, read-only, tri-state closure + hard anti-fake-closure override)
+//                  * Independent PMD Blind Verifier (Veil of Ignorance, read-only, 5-gate audit, tri-state closure, post-review anti-stale SHA-256 guard)
 //                  * Disagreement Logging + Per-Node Rework Token Cost Accounting + Same-Model Effort Escalation + Fresh-Handoff Rework
 
 import { Cancelled } from "./protocol.mjs";
 import { McpRegistry } from "./mcp-client.mjs";
 import { ContextFullError } from "./llm-client.mjs";
-import { DshOfficeState, DSH_BLACKBOARD_PATH, normalizeContainerPath } from "./dsh-state.mjs";
+import { DshOfficeState, DSH_BLACKBOARD_PATH, normalizeContainerPath, sha256Buf } from "./dsh-state.mjs";
 import {
   CLOSURE,
   VERDICT,
@@ -91,12 +91,256 @@ function guessImageMime(filePath, bytes) {
 }
 
 const WRAP_UP_PROMPT = "Time is almost up for this stage. Stop calling tools immediately and reply with your complete, concise summary.";
+const MAX_UPSTREAM_RECOVERIES = 2;
 
 function clipOutput(text, limit = RESULT_CHARS) {
   const str = String(text ?? "");
   if (str.length <= limit) return str;
   const half = Math.floor(limit / 2);
   return `${str.slice(0, half)}\n[... ${str.length - limit} characters clipped ...]\n${str.slice(-half)}`;
+}
+
+/**
+ * Lossless single-tool output clipper: spills full original output to `/tmp/.dsh-office/tool-cache/`
+ * BEFORE clipping the middle so engineers can inspect omitted lines via `read_file(start_line, end_line)`.
+ */
+async function clipOutputWithSpill(text, { limit = RESULT_CHARS, spillFn = null, spillStep = 0 } = {}) {
+  const str = String(text ?? "");
+  if (str.length <= limit) return str;
+  let spillPath = null;
+  if (typeof spillFn === "function") {
+    try {
+      spillPath = await spillFn(spillStep, str);
+    } catch {
+      spillPath = null;
+    }
+  }
+  const half = Math.floor(limit / 2);
+  const spillHint = spillPath
+    ? ` -> full output spilled to ${spillPath}; use read_file with start_line/end_line to inspect omitted lines`
+    : "";
+  return `${str.slice(0, half)}\n[... ${str.length - limit} characters clipped${spillHint} ...]\n${str.slice(-half)}`;
+}
+
+/** Classify transient upstream 502/503/504/timeout/dropped-stream errors eligible for fresh-prefix stage recovery. */
+export function isUpstreamTimeoutOr5xxError(err) {
+  if (!err || err instanceof Cancelled || err instanceof ContextFullError) return false;
+  if (err.name === "ModelError") return false;
+  if (err.isUpstreamTimeout || Number(err.consecutiveUpstreamErrors) > 0) return true;
+  const status = Number(err.httpStatus ?? err.status ?? err.statusCode ?? 0);
+  if (status === 408 || status === 500 || status === 502 || status === 503 || status === 504) return true;
+  const msg = String(err.message || err || "");
+  const code = String(err.code || err.cause?.code || "");
+  return (
+    /\b(502|503|504|408)\b|timed?\s*out|timeout|stream ended before|bad gateway|gateway time|upstream|socket hang up|ECONNRESET|ETIMEDOUT|UND_ERR_(HEADERS|BODY)_TIMEOUT/i.test(msg)
+    || /^(ETIMEDOUT|ECONNRESET|EPIPE|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)$/i.test(code)
+  );
+}
+
+/** Perturb early message prefix on upstream recovery so stateful bridges start a fresh conversation instead of resuming a hung session. */
+function tagMessageForFreshPrefix(msg, recoveryAttempt) {
+  if (!msg || typeof msg !== "object") return;
+  const marker = `[DSH Session Recovery #${recoveryAttempt}: fresh context prefix initialized after upstream timeout/502]`;
+  if (typeof msg.content === "string") {
+    if (!msg.content.includes(marker)) msg.content += `\n\n${marker}`;
+  } else if (Array.isArray(msg.content)) {
+    const already = msg.content.some((p) => typeof p?.text === "string" && p.text.includes(marker));
+    if (!already) msg.content = [...msg.content, { type: "text", text: `\n\n${marker}` }];
+  }
+}
+
+/**
+ * True-disk deliverable signature probe including sha256sum prefix (with stat fallback)
+ * so same-size edits within 1s are detected accurately without being fooled by stray helper writes.
+ */
+export async function probeDeliverableSignature(session, targetPaths = []) {
+  const paths = [...new Set((targetPaths || []).filter((p) => p && !String(p).startsWith("/tmp/")))];
+  if (!paths.length || !session) return "";
+  try {
+    const cmd = paths
+      .map((p) => {
+        const qp = JSON.stringify(p);
+        return `if [ -s ${qp} ] && [ -f ${qp} ]; then h=$(sha256sum -- ${qp} 2>/dev/null | cut -c1-16); st=$(stat -c '%s:%Y' -- ${qp} 2>/dev/null); printf 'DSH_SIG|%s|%s|%s\\n' ${qp} "\${st:-EXISTS}" "$h"; fi`;
+      })
+      .join("; ");
+    const probe = await session.exec(cmd, 15);
+    if (probe.exit_code === 0) {
+      const raw = String(probe.output || "");
+      const sigLines = raw
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.startsWith("DSH_SIG|"));
+      if (sigLines.length > 0) return sigLines.join("|");
+      if (!raw.trim()) return "";
+    }
+  } catch {
+    // fall through to protocol readFile fallback
+  }
+  const parts = [];
+  for (const p of paths) {
+    try {
+      const r = await session.readFile(p);
+      if (r?.bytes && r.bytes.length > 0) {
+        parts.push(`DSH_SIG|${p}|${r.size}|${sha256Buf(r.bytes).slice(0, 16)}`);
+      }
+    } catch {
+      // file missing on disk
+    }
+  }
+  return parts.join("|");
+}
+
+/**
+ * Compute full SHA-256 content hashes for post-review anti-stale verification (exec sha256sum/python3 with readFile fallback).
+ * Returns { method: "exec" | "readFile" | "none", hashes: Map<string, string | null> } where null means missing.
+ */
+export async function probeFilesSha256(session, targetPaths = []) {
+  const paths = [...new Set((targetPaths || []).filter((p) => p && !String(p).startsWith("/tmp/")))].slice(0, 40);
+  const hashes = new Map();
+  if (!paths.length || !session) return { method: "none", hashes };
+  try {
+    const cmd = paths
+      .map((p) => {
+        const qp = JSON.stringify(p);
+        return `if [ -f ${qp} ]; then h=$(sha256sum -- ${qp} 2>/dev/null | awk '{print $1}'); if [ -z "$h" ]; then h=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' ${qp} 2>/dev/null); fi; printf 'DSH_HASH|%s|%s\\n' ${qp} "\${h:-MISSING}"; else printf 'DSH_HASH|%s|MISSING\\n' ${qp}; fi`;
+      })
+      .join("; ");
+    const probe = await session.exec(cmd, 15);
+    if (probe.exit_code === 0) {
+      const lines = String(probe.output || "")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.startsWith("DSH_HASH|"));
+      if (lines.length > 0) {
+        for (const line of lines) {
+          const firstSep = line.indexOf("|");
+          const lastSep = line.lastIndexOf("|");
+          if (lastSep > firstSep) {
+            const filePath = line.slice(firstSep + 1, lastSep);
+            const digest = line.slice(lastSep + 1).trim().toLowerCase();
+            hashes.set(filePath, /^[0-9a-f]{64}$/.test(digest) ? digest : null);
+          }
+        }
+        return { method: "exec", hashes };
+      }
+    }
+  } catch {
+    // fall through to protocol readFile fallback
+  }
+  for (const p of paths) {
+    try {
+      const r = await session.readFile(p);
+      if (r?.bytes && !r.truncated) {
+        hashes.set(p, sha256Buf(r.bytes));
+      } else if (r?.truncated) {
+        hashes.set(p, `truncated:${r.size}`);
+      } else {
+        hashes.set(p, null);
+      }
+    } catch {
+      hashes.set(p, null);
+    }
+  }
+  return { method: "readFile", hashes };
+}
+
+/** Format optional structured `warnings` & `evidence` emitted by Machine Preflight for the PMD Blind Verifier. */
+function formatMachineWarningsAndEvidence(machineAudit) {
+  const rawWarnings = Array.isArray(machineAudit?.warnings) ? machineAudit.warnings : [];
+  const rawEvidence = Array.isArray(machineAudit?.evidence) ? machineAudit.evidence : [];
+  const warnLines = rawWarnings
+    .map((w) => {
+      if (typeof w === "string") return w.trim();
+      if (w && typeof w === "object") {
+        const loc = w.location || w.file || w.path || "";
+        const msg = w.detail || w.message || w.reason || JSON.stringify(w);
+        return loc ? `${loc}: ${msg}` : String(msg);
+      }
+      return "";
+    })
+    .filter(Boolean);
+  const evLines = rawEvidence
+    .map((e) => {
+      if (typeof e === "string") return e.trim();
+      if (e && typeof e === "object") {
+        const loc = e.location || e.cell || e.file || e.path || "";
+        const det = e.detail || e.value || e.message || JSON.stringify(e);
+        if (loc && e.file && loc === e.file && !e.detail) return "";
+        return loc ? `${loc} · ${det}` : String(det);
+      }
+      return "";
+    })
+    .filter(Boolean);
+
+  if (!warnLines.length && !evLines.length) return "";
+  const sections = [
+    "## Machine Preflight Warnings & Unverified Formula/Audit Evidence (VERIFY INDEPENDENTLY!)",
+    "Verify every warning, uncovered formula, cross-file total, and register/reference lint item below independently before issuing VERDICT: PASS.",
+  ];
+  if (warnLines.length) {
+    sections.push("### Warnings");
+    for (const w of warnLines.slice(0, 40)) sections.push(`- [WARNING] ${w}`);
+    if (warnLines.length > 40) sections.push(`- [... ${warnLines.length - 40} more warning(s)]`);
+  }
+  if (evLines.length) {
+    sections.push("### Audit Evidence");
+    for (const e of evLines.slice(0, 50)) sections.push(`- ${e}`);
+    if (evLines.length > 50) sections.push(`- [... ${evLines.length - 50} more evidence record(s)]`);
+  }
+  return sections.join("\n");
+}
+
+/**
+ * Smart Multi-Specialist DAG Guard (mirrors DSH Office governance.cjs `filterArtificialTempSplits`):
+ * Keeps multi-specialist splits ONLY when >= 2 specialists own distinct non-temp workspace deliverables;
+ * otherwise collapses artificial `/tmp/` or duplicate splits into 1 cohesive specialist while cleanly merging all `task` scopes!
+ */
+export function collapseArtificialSpecialistSplits(
+  rawSpecialists = [],
+  { workdir = "/app", contractDeliverables = [], multiSpecialistEnabled = true } = {},
+) {
+  const list = Array.isArray(rawSpecialists) ? rawSpecialists : [];
+  const isTempLike = (rawPath) => {
+    const norm = rawPath ? normalizeContainerPath(rawPath, workdir) : "";
+    if (!norm) return true;
+    const lower = norm.toLowerCase();
+    return lower.startsWith("/tmp/")
+      || lower.includes("/.dsh-office/")
+      || lower.includes("/.office/")
+      || /(^|\/)(temp|scratch|draft-tmp|intermediate)[_-]/i.test(lower);
+  };
+  const realEntries = list.filter((s) => !isTempLike(s?.deliverable));
+  const distinctWorkspaceTargets = new Set(
+    realEntries.map((s) => normalizeContainerPath(s.deliverable, workdir).toLowerCase()),
+  );
+  if (multiSpecialistEnabled && list.length >= 2 && distinctWorkspaceTargets.size >= 2) {
+    return list;
+  }
+  const mergedTask = list.length === 1
+    ? String(list[0]?.task || list[0]?.duty || "").trim()
+    : list
+        .map((m, idx) => {
+          const desc = String(m?.task || m?.duty || "").trim();
+          if (!desc) return "";
+          const label = m?.title || m?.name || `Step ${idx + 1}`;
+          return `${idx + 1}. [${label}] ${desc}`;
+        })
+        .filter(Boolean)
+        .join("\n");
+  const primaryReal = realEntries[0] || list.find((s) => s?.deliverable && !isTempLike(s.deliverable));
+  const fallbackDeliverables = list.flatMap((s) => s.deliverables || []).filter((p) => p && !isTempLike(p));
+  return [
+    {
+      id: "spec_1",
+      name: "Principal Engineer",
+      title: "Lead Physical Engineer",
+      task: mergedTask,
+      deliverable: contractDeliverables[0] || primaryReal?.deliverable || "",
+      deliverables: contractDeliverables.length ? contractDeliverables : fallbackDeliverables,
+      checks: list.flatMap((s) => s.checks || []),
+      deps: [],
+    },
+  ];
 }
 
 function parseWorkerSelfStatus(text) {
@@ -129,11 +373,13 @@ function makeBuiltinTools(readOnly = false) {
       type: "function",
       function: {
         name: "read_file",
-        description: "Read a UTF-8 text file inside the task container (up to 10 MB), including /tmp/.dsh-office/handoff.md, blackboard.md, and tool-cache/ files.",
+        description: "Read a UTF-8 text file inside the task container (up to 10 MB), including /tmp/.dsh-office/handoff.md, blackboard.md, and tool-cache/ files. Pass optional 1-based start_line and end_line to slice large logs, CSVs, or code files cleanly.",
         parameters: {
           type: "object",
           properties: {
             path: { type: "string", description: "Absolute or workdir-relative file path." },
+            start_line: { type: "integer", description: "Optional 1-based inclusive start line number for slicing large files." },
+            end_line: { type: "integer", description: "Optional 1-based inclusive end line number for slicing large files." },
           },
           required: ["path"],
         },
@@ -195,7 +441,7 @@ function makeBuiltinTools(readOnly = false) {
 }
 
 /** Execute a single model tool call safely through DSH File Broker & Circuit Breaker. */
-async function executeToolCall({ session, mcp, dsh, fn, readOnly, agentId, agentName, agentRole, round, toolFailCounts }) {
+async function executeToolCall({ session, mcp, dsh, fn, readOnly, agentId, agentName, agentRole, round, toolFailCounts, spillFn = null, spillStep = 0 }) {
   let args;
   try {
     args = JSON.parse(fn.arguments || "{}");
@@ -228,7 +474,10 @@ async function executeToolCall({ session, mcp, dsh, fn, readOnly, agentId, agent
       const r = await session.exec(args.command, timeout);
       const flags = [r.timed_out ? "TIMED_OUT" : null, r.truncated ? "TRUNCATED" : null].filter(Boolean).join(", ");
       const header = flags ? `exit code ${r.exit_code} (${flags})` : `exit code ${r.exit_code}`;
-      out = { text: clipOutput(`${header}\n${r.output}`), failed: r.exit_code !== 0 || r.timed_out };
+      out = {
+        text: await clipOutputWithSpill(`${header}\n${r.output}`, { limit: RESULT_CHARS, spillFn, spillStep }),
+        failed: r.exit_code !== 0 || r.timed_out,
+      };
     } else if (fn.name === "read_file") {
       const r = dsh
         ? await dsh.brokerReadFile({ filePath: args.path, agentId, agentName, agentRole })
@@ -237,7 +486,37 @@ async function executeToolCall({ session, mcp, dsh, fn, readOnly, agentId, agent
         out = { text: `error: ${r.reason}`, failed: true };
       } else {
         const note = r.truncated ? `\n[file has ${r.size} bytes; read_file returns at most 10 MB]` : "";
-        out = { text: clipOutput(r.bytes.toString("utf8")) + note, failed: false };
+        const fullText = r.bytes.toString("utf8");
+        const hasStart = args.start_line != null && args.start_line !== "";
+        const hasEnd = args.end_line != null && args.end_line !== "";
+        if (hasStart || hasEnd) {
+          const rawStart = hasStart ? Math.trunc(Number(args.start_line)) : 1;
+          const rawEnd = hasEnd ? Math.trunc(Number(args.end_line)) : Infinity;
+          if (!Number.isFinite(rawStart) || (hasEnd && !Number.isFinite(rawEnd))) {
+            out = { text: "error: start_line and end_line must be valid integers", failed: true };
+          } else {
+            const lines = fullText.split(/\r?\n/);
+            const totalLines = lines.length;
+            const s = Math.max(1, rawStart);
+            const e = Math.min(totalLines, rawEnd);
+            if (s > totalLines) {
+              out = { text: `[EOF: start_line ${s} exceeds file length (${totalLines} lines)]${note}`, failed: false };
+            } else if (e < s) {
+              out = { text: `error: end_line (${rawEnd}) must be >= start_line (${rawStart})`, failed: true };
+            } else {
+              let sliced = lines.slice(s - 1, e).map((l, i) => `${s + i}: ${l}`).join("\n");
+              if (sliced.length > RESULT_CHARS) {
+                sliced = `${sliced.slice(0, RESULT_CHARS)}\n[... Slice truncated at ${RESULT_CHARS} chars; request a smaller start_line/end_line range (total ${totalLines} lines) ...]`;
+              } else {
+                sliced += `\n[Lines ${s}-${e} of ${totalLines}]`;
+              }
+              out = { text: sliced + note, failed: false };
+            }
+          }
+        } else {
+          const clipped = await clipOutputWithSpill(fullText, { limit: RESULT_CHARS, spillFn, spillStep });
+          out = { text: clipped + note, failed: false };
+        }
       }
     } else if (fn.name === "view_image") {
       const r = dsh
@@ -314,7 +593,10 @@ async function executeToolCall({ session, mcp, dsh, fn, readOnly, agentId, agent
       } else {
         const res = await mcp.execute(fn.name, args);
         const isErr = /^error:/i.test(String(res || "").trim());
-        out = { text: clipOutput(res), failed: isErr };
+        out = {
+          text: await clipOutputWithSpill(res, { limit: RESULT_CHARS, spillFn, spillStep }),
+          failed: isErr,
+        };
       }
     } else {
       out = { text: `error: unknown tool "${fn.name}"`, failed: true };
@@ -375,26 +657,15 @@ async function runAgentStage({
   let endedOnEmptyNudge = false;
   let checkpointNudges = 0;
   let lastCompactTurn = -10;
+  let upstreamRecoveries = 0;
 
   const spillFn = dsh ? (idx, content) => dsh.spillToolOutput(idx, content) : null;
   const workspaceTargets = (targetDeliverables || []).filter((p) => p && !String(p).startsWith("/tmp/"));
   const isReworkPhase = !readOnly && phase.includes("rework");
   let stageWorkspaceWrites = 0;
 
-  // Snapshot deliverable mtime/size before rework starts so checkpoint detects whether rework actually UPDATED existing files on disk!
-  async function probeDeliverableSignature() {
-    if (!workspaceTargets.length) return "";
-    try {
-      const cmd = workspaceTargets
-        .map((p) => `if [ -s ${JSON.stringify(p)} ]; then stat -c '%n:%s:%Y' ${JSON.stringify(p)} 2>/dev/null || echo "${p}:EXISTS"; fi`)
-        .join("; ");
-      const probe = await session.exec(cmd, 10);
-      return String(probe.output || "").trim();
-    } catch {
-      return "";
-    }
-  }
-  const reworkBaselineSig = isReworkPhase ? await probeDeliverableSignature() : "";
+  // Snapshot deliverable sha256/stat signature before rework starts so checkpoint detects actual target file updates!
+  const reworkBaselineSig = isReworkPhase ? await probeDeliverableSignature(session, workspaceTargets) : "";
 
   while (turns < maxTurns) {
     turns += 1;
@@ -487,6 +758,49 @@ async function runAgentStage({
       }
       if (session.abort.signal.aborted) throw new Cancelled();
       if (callSignal.aborted && !session.abort.signal.aborted) continue;
+      if (isUpstreamTimeoutOr5xxError(err)) {
+        upstreamRecoveries += 1;
+        const leftSec = session.secondsLeft();
+        if (upstreamRecoveries <= MAX_UPSTREAM_RECOVERIES && (leftSec === null || leftSec > 60)) {
+          const allowT3 = phase !== "architect" && messages.length > 14;
+          const c = await compactMessagesProgressiveAsync(messages, {
+            forceHard: true,
+            allowTier3: allowT3,
+            keepRecent: 6,
+            charBudget: Math.min(110_000, Math.floor(compactAtTokens * 1.5)),
+            spillFn,
+          });
+          tagMessageForFreshPrefix(messages[1] || messages[0], upstreamRecoveries);
+          const reframePrompt = phase === "architect"
+            ? `[DSH Upstream Recovery ${upstreamRecoveries}/${MAX_UPSTREAM_RECOVERIES}] Previous call hit an upstream timeout/502 error. A fresh session with compacted context has been started. Continue directly and output the complete Frozen Engineering Acceptance Contract (all 6 sections).`
+            : phase.includes("pmd_verify")
+              ? `[DSH Upstream Recovery ${upstreamRecoveries}/${MAX_UPSTREAM_RECOVERIES}] Previous verification call hit an upstream timeout/502 error. A fresh session with compacted context has been started. Continue your clean-room audit directly and output your final VERDICT (PASS, REWORK, or UNDECIDABLE).`
+              : `[DSH Upstream Recovery ${upstreamRecoveries}/${MAX_UPSTREAM_RECOVERIES}] Previous call hit an upstream timeout/502 error. A fresh session with compacted context has been started. Do NOT restart from scratch — reuse existing scripts/files in /tmp and workspace, finish writing and verifying all target deliverables on disk, and provide your complete summary.`;
+          messages.push({ role: "user", content: reframePrompt });
+          llm.resetUpstreamErrors?.();
+          lastCompactTurn = turns;
+          lastPromptTokens = estimateMessageTokens(messages);
+          session.log(
+            `[${phase}] upstream timeout/502 recovery ${upstreamRecoveries}/${MAX_UPSTREAM_RECOVERIES}: forced fresh session prefix + emergency compaction tiers=[${c.tiersApplied.join(",")}] (${c.beforeChars}->${c.afterChars} chars); err=${String(err?.message || err).slice(0, 180)}`,
+          );
+          continue;
+        }
+        const errMsg = String(err?.message || err).slice(0, 300);
+        session.log(
+          `[${phase}] upstream timeout/502 persisted after ${upstreamRecoveries - 1} recovery attempt(s); gracefully returning with preserved summary/deliverables (${errMsg})`,
+        );
+        const preserved = (head || (updateSessionSummary ? session.summary : "") || "").trim();
+        const fallbackText = preserved
+          || `[DSH Graceful Degrade] Stage "${phase}" ended after repeated upstream timeout/502 errors (${errMsg.slice(0, 180)}). Preserved partial workspace deliverables on disk.`;
+        if (updateSessionSummary && fallbackText && !session.summary) session.summary = fallbackText;
+        return {
+          text: fallbackText,
+          lastPromptTokens,
+          endedOnEmptyNudge: true,
+          upstreamFailed: true,
+          upstreamError: errMsg,
+        };
+      }
       throw err;
     }
 
@@ -494,7 +808,13 @@ async function runAgentStage({
     if (usage) {
       const pTok = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || 0;
       const oTok = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || 0;
-      const cTok = Number(usage.prompt_tokens_details?.cached_tokens ?? usage.cache_read_input_tokens ?? 0) || 0;
+      const cTok = Number(
+        usage.prompt_tokens_details?.cached_tokens
+        ?? usage.prompt_cache_hit_tokens
+        ?? usage.cache_read_input_tokens
+        ?? usage.cache_read_tokens
+        ?? 0,
+      ) || 0;
       if (pTok) lastPromptTokens = pTok;
       if (dsh && agentId) {
         dsh.recordNodeTokenUsage({
@@ -577,6 +897,8 @@ async function runAgentStage({
         agentRole,
         round,
         toolFailCounts,
+        spillFn,
+        spillStep: messages.length + batchResults.length,
       });
       batchResults.push({ call, result });
       if (result.image) attachedImages.push(result.image);
@@ -651,19 +973,16 @@ async function runAgentStage({
     ) {
       const targetHint = workspaceTargets.length ? ` (${workspaceTargets.join(", ")})` : "";
       if (isReworkPhase && reworkBaselineSig) {
-        const curSig = stageWorkspaceWrites > 0 ? "UPDATED_BY_TOOL" : await probeDeliverableSignature();
+        const curSig = await probeDeliverableSignature(session, workspaceTargets);
         if (curSig === reworkBaselineSig) {
           checkpointNudges += 1;
           messages.at(-1).content += `\n\n[DSH REWORK UPDATE CHECKPOINT ${checkpointNudges}/${checkTurns.length} - Turn ${turns}/${maxTurns}] NONE of your target workspace deliverables have been UPDATED on disk yet during this rework round${targetHint}! Stop open-ended investigation right now, apply the PMD fixes in your builder script, and regenerate the updated deliverables on disk within the next 3 turns.`;
           session.log(`[${phase}] injected DSH Rework Update Checkpoint ${checkpointNudges}/${checkTurns.length} at turn ${turns}`);
         }
       } else {
-        let deliverableExistsOnDisk = stageWorkspaceWrites > 0
-          || [...session.touchedFiles].some((p) => !String(p).startsWith("/tmp/"));
-        if (!deliverableExistsOnDisk && workspaceTargets.length > 0) {
-          const curSig = await probeDeliverableSignature();
-          if (curSig) deliverableExistsOnDisk = true;
-        }
+        const deliverableExistsOnDisk = workspaceTargets.length > 0
+          ? Boolean(await probeDeliverableSignature(session, workspaceTargets))
+          : stageWorkspaceWrites > 0;
         if (!deliverableExistsOnDisk) {
           checkpointNudges += 1;
           const strictness = checkpointNudges >= 2 ? "MANDATORY BUILD GATE" : "DELIVERABLE CHECKPOINT";
@@ -799,7 +1118,7 @@ async function executeSpecialistNode({
       baselineFiles,
     });
     session.log(
-      `[DSH] Machine Preflight (${spec.id}) round ${round}: ran=${machineAudit.ran} candidates=${machineAudit.candidateCount} existing=${machineAudit.existingFiles.length} new=${machineAudit.newFiles?.length || 0} modifiedInputs=${machineAudit.modifiedInputs?.length || 0} hard_failures=${machineAudit.hardFailures.length}`,
+      `[DSH] Machine Preflight (${spec.id}) round ${round}: ran=${machineAudit.ran} candidates=${machineAudit.candidateCount} existing=${machineAudit.existingFiles.length} new=${machineAudit.newFiles?.length || 0} modifiedInputs=${machineAudit.modifiedInputs?.length || 0} hard_failures=${machineAudit.hardFailures.length} warnings=${machineAudit.warnings?.length || 0}`,
     );
 
     // ---- CAS Snapshot & Automatic G=1 Regression Rollback Guard ----
@@ -856,10 +1175,21 @@ async function executeSpecialistNode({
     });
 
     let verdict;
+    let pmdUpstreamFailed = false;
+    let postReviewPrimarySha = primaryFile?.sha256 || null;
     if (fastReview.fastDecided) {
       verdict = fastReview.verdict;
       session.log(`[DSH] Programmatic Fast Review (${spec.id}) round ${round} verdict=${verdict.status} (0 LLM review tokens)`);
     } else {
+      const reviewTargetPaths = [
+        ...new Set([
+          ...machineAudit.existingFiles.map((f) => f.path),
+          ...nodeDeliverables,
+        ].filter((p) => p && !String(p).startsWith("/tmp/"))),
+      ];
+      const preReviewHashes = await probeFilesSha256(session, reviewTargetPaths);
+      const machineProofBlock = formatMachineWarningsAndEvidence(machineAudit);
+
       // Fresh conversation — zero worker reasoning trace (Clean-Room Veil of Ignorance)
       const verifyMessages = [
         { role: "system", content: buildPmdVerifierSystemPrompt(session.workdir, mcpSection, Boolean(workspaceInv?.hasVisualAssets), archetype) },
@@ -877,6 +1207,7 @@ async function executeSpecialistNode({
             "",
             "## Zero-Token Deep Compiled Machine Preflight Audit Report (objective disk + inner-ZIP + source-mutation diff checks)",
             machineAudit.reportText,
+            ...(machineProofBlock ? ["", machineProofBlock] : []),
             "",
             "## Worker's Delivery Summary (untrusted — verify via Clean-Room independent recomputation from raw inputs AND check Gate 5 completeness)",
             workerSummary || "(no summary provided)",
@@ -902,11 +1233,93 @@ async function executeSpecialistNode({
         stageKind: "review",
         contextProfile,
       });
-      verdict = enforceMachineHardGate(parseBlindVerdict(verifyRes.text), machineAudit);
-      if (verdict.overriddenPass) {
-        session.log(`[DSH] Machine Hard-Gate overrode PASS -> REWORK (${machineAudit.hardFailures.length} failure(s))`);
+
+      if (verifyRes.upstreamFailed) {
+        pmdUpstreamFailed = true;
+        verdict = {
+          status: VERDICT.UNDECIDABLE,
+          closure: CLOSURE.UNDECIDABLE,
+          undecidableReason: "need_tool",
+          hardBlocked: machineAudit.hardFailures.length > 0,
+          overriddenPass: false,
+          openIssues: [`PMD blind audit interrupted by repeated upstream timeout/502: ${verifyRes.upstreamError || "upstream error"}`],
+          evidence: "",
+          comment: "PMD blind audit interrupted by repeated upstream timeout/502; preserving current workspace deliverables.",
+          gaps: "",
+        };
+      } else {
+        verdict = enforceMachineHardGate(parseBlindVerdict(verifyRes.text), machineAudit);
+        if (verdict.overriddenPass) {
+          session.log(`[DSH] Machine Hard-Gate overrode PASS -> REWORK (${machineAudit.hardFailures.length} failure(s))`);
+        }
+
+        // Post-Review Anti-Stale SHA-256 Check (mirrors DSH Office main.cjs:1780-1783 & governance.cjs superseded guard):
+        // Re-hash deliverables after PMD completes; reject CLOSED if any deliverable mutated or disappeared mid-review!
+        if ((verdict.closure === CLOSURE.CLOSED || verdict.status === VERDICT.PASS) && reviewTargetPaths.length > 0) {
+          const postReviewHashes = await probeFilesSha256(session, reviewTargetPaths);
+          const mutatedPaths = [];
+          if (preReviewHashes.method !== "none" && postReviewHashes.method !== "none") {
+            for (const p of reviewTargetPaths) {
+              if (preReviewHashes.hashes.get(p) !== postReviewHashes.hashes.get(p)) {
+                mutatedPaths.push(p);
+              }
+            }
+          }
+          if (postReviewHashes.method === "exec") {
+            for (const f of machineAudit.existingFiles) {
+              if (f.sha256 && /^[0-9a-f]{64}$/i.test(f.sha256)) {
+                const postH = postReviewHashes.hashes.get(f.path);
+                if (postH !== f.sha256.toLowerCase() && !mutatedPaths.includes(f.path)) {
+                  mutatedPaths.push(f.path);
+                }
+              }
+            }
+          }
+          if (primaryFile?.path && postReviewHashes.hashes.has(primaryFile.path)) {
+            if (postReviewHashes.method === "exec" || mutatedPaths.length > 0) {
+              postReviewPrimarySha = postReviewHashes.hashes.get(primaryFile.path) ?? null;
+            }
+          }
+          if (mutatedPaths.length > 0) {
+            const reason = `Deliverable mutated during PMD review (superseded): ${mutatedPaths.join(", ")}`;
+            verdict = {
+              ...verdict,
+              status: VERDICT.REWORK,
+              closure: CLOSURE.UNCLOSED,
+              superseded: true,
+              hardBlocked: true,
+              overriddenPass: true,
+              comment: reason,
+              openIssues: [reason, ...(verdict.openIssues || [])],
+              gaps: `VERDICT: REWORK (superseded — deliverable mutated mid-review)\n1. [FORMAT/MISSING] ${reason}. Re-verify the current on-disk artifact(s) cleanly.`,
+            };
+            session.log(`[DSH] Anti-Stale Guard (${spec.id}): rejected PASS -> REWORK (superseded: ${mutatedPaths.join(", ")})`);
+          }
+        }
       }
       session.log(`[DSH] PMD Blind Audit (${spec.id}) round ${round} verdict=${verdict.status}`);
+    }
+
+    // Strict Closure Guard (mirrors DSH Office main.cjs:1780-1783):
+    // Block PASS/CLOSED if the worker stage ended on repeated empty nudges or self-reported `blocked`.
+    if (
+      (verdict.closure === CLOSURE.CLOSED || verdict.status === VERDICT.PASS)
+      && (workerRes.endedOnEmptyNudge || employeeStatus === "blocked")
+    ) {
+      const reason = workerRes.endedOnEmptyNudge
+        ? "Worker ended on repeated empty replies without clean completion; cannot close as PASS."
+        : "Worker self-reported status=blocked; cannot close as PASS while blocked.";
+      verdict = {
+        ...verdict,
+        status: VERDICT.REWORK,
+        closure: CLOSURE.UNCLOSED,
+        hardBlocked: true,
+        overriddenPass: true,
+        comment: reason,
+        openIssues: [reason, ...(verdict.openIssues || [])],
+        gaps: `VERDICT: REWORK (Strict Closure Guard)\n1. [HARD CONSTRAINT] ${reason}`,
+      };
+      session.log(`[DSH] Strict Closure Guard (${spec.id}): blocked PASS -> REWORK (endedOnEmptyNudge=${workerRes.endedOnEmptyNudge}, employeeStatus=${employeeStatus})`);
     }
 
     // ---- Disagreement Log (Employee Claim vs Objective Verification — never smoothed over) ----
@@ -966,6 +1379,8 @@ async function executeSpecialistNode({
       approved: approvedNow,
       status: employeeStatus,
       deliverableSha256: primaryFile?.sha256 || null,
+      postReviewSha256: postReviewPrimarySha || null,
+      superseded: Boolean(verdict.superseded),
       deliverableBytes: primaryFile?.sizeBytes || 0,
       reviewComment: verdict.comment || "",
       reviewEvidence: verdict.evidence || "",
@@ -976,7 +1391,8 @@ async function executeSpecialistNode({
       report: workerSummary,
     });
 
-    if (approvedNow) {
+    const effectivelyApproved = approvedNow && !finalRecord?.state?.superseded && finalRecord?.state?.closure !== CLOSURE.UNCLOSED;
+    if (effectivelyApproved || pmdUpstreamFailed) {
       break;
     }
 
@@ -1074,8 +1490,11 @@ async function executeSpecialistNode({
       targetDeliverables: nodeDeliverables,
       contextProfile,
     });
-    workerSummary = mergeFinalSummary(workerSummary, workerRes.text);
+    if (!workerRes.upstreamFailed || !workerSummary) {
+      workerSummary = mergeFinalSummary(workerSummary, workerRes.text);
+    }
     if (isTerminalNode && workerSummary) session.summary = workerSummary;
+    if (workerRes.upstreamFailed) break;
   }
 
   // Final post-rework safety guard: if last rework regressed from a verified CAS snapshot without another verify round, restore CAS!
@@ -1117,7 +1536,7 @@ async function executeSpecialistNode({
   return { record: finalRecord, summary: workerSummary };
 }
 
-/** Main entry: solve one PLE task session using Full DSH Office v1.9.0 Hard Governance. */
+/** Main entry: solve one PLE task session using Full DSH Office v1.9.3 Hard Governance. */
 export async function solveTask(session, llm, opts = {}) {
   const maxReworkRounds = Number(opts.maxReworkRounds ?? process.env.MAX_REWORK_ROUNDS ?? 2);
   const mode = chooseExecutionMode(session, opts.mode ?? process.env.DSH_MODE ?? "auto");
@@ -1165,7 +1584,7 @@ export async function solveTask(session, llm, opts = {}) {
     return directRes.text || session.summary;
   }
 
-  // ---- Full DSH Office v1.9.0 Deep Hard-Governance Pipeline ----
+  // ---- Full DSH Office v1.9.3 Deep Hard-Governance Pipeline ----
   const complexity = classifyTaskComplexity(session.instruction);
   const workspaceInv = await runWorkspaceInventoryScan(session);
   const archetype = classifyTaskArchetype({
@@ -1225,31 +1644,14 @@ export async function solveTask(session, llm, opts = {}) {
     deliverables: contract.deliverables,
   });
 
-  // Smart Multi-Specialist DAG Guard:
-  // Only split into 2-3 specialists when >= 2 specialists own DISTINCT real workspace deliverables outside /tmp/
-  // (prevents artificial /tmp/ intermediate splits on single-archive tasks like output/submission.zip!).
-  const distinctWorkspaceTargets = new Set(
-    (contract.specialists || [])
-      .map((s) => (s.deliverable ? normalizeContainerPath(s.deliverable, session.workdir) : ""))
-      .filter((p) => p && !p.startsWith("/tmp/")),
-  );
-  const useMultiSpecialist = multiSpecialistEnabled && contract.specialists.length >= 2 && distinctWorkspaceTargets.size >= 2;
-  const specialists = useMultiSpecialist
-    ? contract.specialists
-    : [
-        {
-          id: "spec_1",
-          name: "Principal Engineer",
-          title: "Lead Physical Engineer",
-          task: contract.specialists.length === 1 ? (contract.specialists[0]?.task || "") : "",
-          deliverable: contract.deliverables[0] || contract.specialists.find((s) => s.deliverable && !s.deliverable.startsWith("/tmp/"))?.deliverable || "",
-          deliverables: contract.deliverables.length
-            ? contract.deliverables
-            : contract.specialists.flatMap((s) => s.deliverables || []).filter((p) => p && !p.startsWith("/tmp/")),
-          checks: contract.specialists.flatMap((s) => s.checks || []),
-          deps: [],
-        },
-      ];
+  // Smart Multi-Specialist DAG Guard (mirrors DSH Office filterArtificialTempSplits):
+  // Only split into 2-3 specialists when >= 2 specialists own DISTINCT real workspace deliverables outside /tmp/;
+  // when collapsing artificial /tmp/ splits into 1 specialist, merge all `task` descriptions cleanly!
+  const specialists = collapseArtificialSpecialistSplits(contract.specialists, {
+    workdir: session.workdir,
+    contractDeliverables: contract.deliverables,
+    multiSpecialistEnabled,
+  });
 
   // Normalize specialist deliverable paths against workdir for exact File Broker & Machine Check matching
   for (const s of specialists) {
@@ -1280,7 +1682,48 @@ export async function solveTask(session, llm, opts = {}) {
     );
     if (!ready.length) break;
 
-    const batch = ready.slice(0, dagConcurrency);
+    // Strict DAG Upstream Guard (mirrors DSH Office main.cjs:1944-1950):
+    // Block dispatching downstream specialists when ANY upstream dependency ended UNCLOSED/not approved.
+    const runnable = [];
+    for (const s of ready) {
+      const blockedBy = (s.deps || []).filter((depId) => {
+        const rec = completedMap.get(depId);
+        return !rec || rec.state?.closure !== CLOSURE.CLOSED || !rec.state?.approved;
+      });
+      if (blockedBy.length > 0) {
+        const issue = `Upstream not accepted (ended UNCLOSED): ${blockedBy.join(", ")}`;
+        session.log(`[DSH] DAG Upstream Guard: blocking downstream specialist ${s.id} (${s.name}) — ${issue}`);
+        const blockedRec = await dsh.recordNodeCheckpoint({
+          id: s.id,
+          name: s.name,
+          title: s.title,
+          deliverable: s.deliverable || "",
+          deliverables: s.deliverables || [],
+          round: 0,
+          closure: CLOSURE.UNCLOSED,
+          approved: false,
+          status: "blocked",
+          reviewComment: issue,
+          openIssues: [issue],
+          report: issue,
+        });
+        completedMap.set(s.id, blockedRec || {
+          id: s.id,
+          name: s.name,
+          title: s.title,
+          deliverable: s.deliverable || "",
+          process: { round: 0, status: "blocked" },
+          state: { closure: CLOSURE.UNCLOSED, approved: false, openIssues: [issue] },
+          result: { report: issue },
+        });
+        summaries.push(`### ${s.name} (${s.title})\n[Blocked] ${issue}`);
+        continue;
+      }
+      runnable.push(s);
+    }
+    if (!runnable.length) continue;
+
+    const batch = runnable.slice(0, dagConcurrency);
     const remainingNodes = specialists.length - completedMap.size;
 
     await Promise.all(
