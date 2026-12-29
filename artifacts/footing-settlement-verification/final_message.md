@@ -1,0 +1,51 @@
+Status: done
+
+### Deliverable Issued
+- **Verification Memorandum (Item 051 — Block C Spread Footings & Long-Term Clay Settlement)**: `/filesystem/Thelbridge_Verification_Memo_Item051_BlockC.docx` (10 pages, derived directly from `/filesystem/Thelbridge_Verification_Memo_TEMPLATE_v1.docx` preserving letterhead, borders, Calibri styling, all five exact numbered template sections, and the Thelbridge signature block).
+- **Routing**: From **Rahul Nimkar, Geotechnical Reviewer** to **Adrian Vance, Project Engineer**, copied (`Cc:`) to **Rachel Marlbeck, University Program Director — Thornbury State University**, dated `07/17/2026` (ahead of the `07/20/2026` due date and `07/22/2026` Level-3 hold-point).
+- **Workspace & MCP Integrity**: No existing workspace files under `/filesystem/Birchwood/` or the template were modified; MCP `mail` and `calendar` were left untouched.
+
+---
+
+### Formal Disposition & Hold-Point Determination
+- **Verification Register Item 051 Disposition**: **`NOT VERIFIED`** (Register Status remains **`Open`** per Package A Verification Register `COVER` Row 28 design-review terminology; design authority rests solely with the EOR).
+- **Immediate Mandatory Load Hold (`Spec 31 20 00 Rev.3` Article `3.6.B`)**: Because predicted settlement exceeds the `1.0 in` total / `0.5 in` differential tolerances by more than fivefold, Article `3.6.B` is immediately triggered — the EOR must be notified in writing and **no additional load** (structural, architectural, cladding, MEP equipment, or material staging) may be applied to Block C or structurally coupled Block C podium bays until a PE-sealed written disposition and remediation design is issued and independently verified.
+- **`07/22/2026` Level-3 Hold-Point Governance**: Distinguishes the immediate Block C load hold from the `07/22/2026` (`0530`) Block A/B Level-3 concrete placement (primarily conditioned on Items `052`, `053`, `057` and supported by `050`, `055`). Because Item `051` was placed on the `07/20/2026` closure list by the Owner's `07/06/2026` directive and Blocks A/B/C share a continuous podium rigid transfer diaphragm (`CB-DBM-001 Rev.2` §§1, 7.6), Adrian Vance and Rachel Marlbeck must determine in writing (via Distribution List `5.4 Hold-Point Release`) ahead of `07/22/2026` whether to defer the pour or issue a strictly scoped Block A/B release conditioned upon PE-sealed EOR confirmation of structural load-path isolation from Block C and closure of all other hold-point-critical items.
+
+---
+
+### Key Independent Verification Results
+1. **Omission of Mandatory Consolidation Analysis (`CB-GEO-007 Rev.0`, `09/30/2025`)**:
+   - `Sheet 3 (Schmertmann)` computes only immediate elastic settlement ($S_{i,\max} = 0.90\text{ in}$ at `F-C6`, $S_{i,\min} = 0.70\text{ in}$ at `F-C12`, $\Delta S_i = 0.20\text{ in}$, `1/2,150`).
+   - `Sheet 4 (Consolidation)` is completely blank (`"—"`, *"Not computed. Serviceability taken from the immediate settlement result on Sheet 3."*), directly violating `KGI-2024-0417 Rev.2` §§1, 8.1, 9.1 and `CB-DBM-001 Rev.2` §7.3.
+   - Internal Sheet 3 defects also identified: SP-SM sand modeled to `5.25 ft` below footing instead of `2.5 ft` (`El. 740.5` to `El. 738.0`), clay assigned $E_u = 150\text{ tsf} > E_{s,\text{sand}} = 130\text{ tsf}$ (contradicting Sheet 3 Row 53), and citations to non-existent `GIR §5.2` (`130 tsf`) and Vantree `CU-triaxial` sources.
+2. **Independent Consolidation Recomputation (`Cc = 0.28`, `Cr = 0.045`, `e0 = 0.92`, `H = 18.0 ft`, `σ'0 = 1,850 psf`, `σ'p = 1,900 psf`, `OCR = 1.03`, `Δσ = 900 psf`)**:
+   - **Normally Consolidated Formulation (`KGI-2024-0417 Rev.2` §8.1)**: $S_c = \mathbf{5.42\text{ in}}$ (`0.4519 ft`; reproduces GIR Table 8-1: `3.8 in` at `600 psf`, `5.9 in` at `1,000 psf`) — **5.42× the `1.0 in` limit**.
+   - **Exact Two-Branch Formulation (`Cr` to `1,900 psf`, then `Cc`)**: $S_c = 0.06 + 5.06 = \mathbf{5.12\text{ in}}$ — **5.12× the `1.0 in` limit**.
+   - **Combined Total Settlement (`Si + Sc`)**: **`6.32 in`** (NC) or **`6.02 in`** (two-branch) — **6.02×–6.32× the `1.0 in` limit** (and consolidation alone still exceeds `1.0 in` by `>5×` even accounting for Schmertmann `2B` overlap into the clay).
+   - **Single-Footing Stress, Differential & `σ'0` Sensitivity**: Isolated Boussinesq center $\Delta\sigma$ at `El. 729.0` gives `1,100 psf` (`850 psf` 2:1) under `F-C6` vs `739 psf` (`629 psf` 2:1) under `F-C12`, indicating **`~1.5–1.8+ in`** long-term differential settlement (`>3×` the `0.5 in` limit). Computing `σ'0` from Boring `B-09` stratigraphy (`1,685–1,810 psf`) increases $S_c$ further to `5.52–5.85 in` (NC).
+3. **Time-Rate Consolidation (`Hdr = 9.0 ft` double drainage, `cv = 4.4 × 10⁻⁴ cm²/s ≈ 0.0409 ft²/day`)**:
+   - **$t_{50} = 390\text{ days}$ (`1.07 yr`; range `1.04–1.09 yr`)** and **$t_{90} = 1,679\text{ days}$ (`4.60 yr`; range `4.49–4.70 yr`)**, confirming multi-year consolidation extending well past construction completion; secondary compression ($C_\alpha$) remains unassessed.
+4. **Field Settlement Monitoring Correlation (`Settlement_Monitoring_BlockC.xlsx`, 15 rounds `12/12/2025`–`06/26/2026`, `196 days`)**:
+   - Benchmark stability verified (`BM-SITE-A1`/`BM-SITE-A2` within `0.003 ft`; all loops closed within tolerance).
+   - Round 15 (`06/26/2026`): `-0.31 in` (`MP-12`) to **`-0.61 in` (`MP-7`, `FTG-C7`)** — **`61%` of `1.0 in` total tolerance consumed** under partial construction dead loads.
+   - Measured differential: overall spread **`0.30 in`**; maximum adjacent-column orthogonal differential **`0.23 in`** (`MP-7/MP-3` and `MP-8/MP-12`; `MP-6/MP-10 = 0.22 in`) — **`46%` of `0.50 in` tolerance consumed** (`~1/1,252` across a `24 ft` bay).
+   - **Accelerating, non-stabilizing rate**: `MP-7` increased **`2.33×`** from `-0.03 in/14 days` (`0.00214 in/day`) to **`-0.07 in/14 days` (`0.00500 in/day`, `~0.15 in/mo`)**; linear continuation crosses `1.00 in` in **`~78 days` (`~09/12/2026`)**. **Round 16 (`07/10/2026`) is overdue.**
+5. **As-Built Constraints, Aquitard Sealing & Cross-Document Discrepancies**:
+   - Block C superstructure (`L1–L3` framing, roof steel, podium SOG) is already built, requiring engineered underpinning rather than footing resizing; per `KGI-2024-0417 Rev.2` §9.6, **any underpinning penetrating the CL clay (`El. 738.0`–`720.0`) must be positively sealed at the aquitard horizon** against the confined SW-GW aquifer (`El. 738.0` piezometric head, confirmed across 19 rounds through `06/28/2026`).
+   - Seven documented cross-record discrepancies are itemized in Table 3 of the memorandum (including `S-201` Detail `3/S-201` `7'-6"×7'-6"×2'-0"` at `El. 746.0` vs `CB-GEO-007` `8.5–10.5 ft` at `El. 740.5` [below `El. 742.0` water table] vs monitoring `30–36 in` footings; `S-101` 30 column symbols on `B–L/6–8` vs 12 monitored footings on `A–D/1–3`; `F-C6` vs `FTG-C7` heaviest-load reversal; non-existent `GIR §5.4` `4,000 psf` citation; superseded `CB-DBM-001 Rev.1` / `S-101 Rev.2` citations; `S-101 Rev.4` mis-cross-referencing `S-201/5` and `S-201/3`; and Shelby-tube elevation/index transcription scatter).
+
+---
+
+### Required Closure Deliverables & Responsible Parties (Table 4 of Memorandum)
+1. **Calloway Braddock Structural Engineers, LLC (`Gregory Nash, PE`, EOR)**: PE-sealed `CB-GEO-007 Rev.1` (full consolidation, time-rate, per-footing $\Delta\sigma$, total/differential checks on reconciled as-built geometry/loads, structural evaluation of accrued `-0.61 in`/`0.23 in` movement) + PE-sealed `Spec 31 20 00` Article `3.6.B` Written Disposition, Underpinning/Remediation Design, and revised Drawings `S-101`/`S-201 Rev.5` (plus written Block A/B podium load-path isolation confirmation if scoped `07/22/2026` release is sought).
+2. **Kelbrook Geotechnical, Inc. (`Alden Roscombe, PE`, Geotechnical Consultant of Record)**: PE-sealed geotechnical concurrence on `CB-GEO-007 Rev.1` and underpinning design, positive CL aquitard sealing verification per `KGI-2024-0417 Rev.2` §9.6, written bearing-capacity confirmation at as-built footing elevation, and assessment of supplemental Block C sampling/back-analysis needs.
+3. **Rowan Bay Constructors, Inc. (`Steven Kendrow`, PX; `Marcus Whitfield`, Supt.; `Dennis Halloran, PLS`)**: Immediate Block C load hold per Article `3.6.B`; immediate transmittal of overdue Round 16 (`07/10/2026`) and a current survey round plus transition to weekly monitoring with Article `3.6.C` alert triggers; Block C as-built footing dimension/thickness/underside elevation survey and dated staged-load log.
+4. **Keil & Draycott Architects, LLC (AOR)**: Architectural, partition, cladding, and movement-joint review against EOR's post-remediation residual settlement envelope.
+5. **Thelbridge (`Adrian Vance`, Project Engineer) & Thornbury State University (`Rachel Marlbeck`, Owner)**: Issue formal Article `3.6.B` written notice via Distribution List `5.4 Hold-Point Release`, record Item `051` as `NOT VERIFIED` (`Open`), and issue the written `07/22/2026` hold-point governance determination.
+
+---
+
+### Verification & Self-Audit Checks Performed
+- **Automated Consistency Audit (`/tmp/self_audit_consistency.py`)**: PASSED — verified all 5 exact template headings, letterhead, `To`/`From`/`Cc`/`Date`/`Subject` header block, signature block, zero leftover gray italic placeholders, exact numerical agreement across all calculations and monitoring readings, bidirectional citation alignment across all 18 documents in Section 2, and zero prohibited terminology (`NOT VERIFIED` used; zero instances of `approve`/`approved`/`approval`, `REJECTED`, `ACCEPTED`, or erroneous `PE` credentials).
+- **Visual Ground-Truthing (`view_image`)**: Inspected rendered source drawings (`S-101 Rev.4`, `S-201 Rev.4`, and zoomed crop of Detail `3/S-201`) and inspected rendered PNGs of the final deliverable (`/filesystem/Thelbridge_Verification_Memo_Item051_BlockC.docx` converted via LibreOffice to PDF/PNG at 150 DPI), confirming crisp fixed-grid table proportions, clean page breaks, single-line footer pagination (`Page 1 of 10` through `Page 10 of 10`), zero text clipping, and an intact signature block.

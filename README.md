@@ -2,6 +2,15 @@
 
 A pure Node.js 22 (ESM, 2 pinned deps: `undici`, `ws`), pure-BYOK headless autonomous engineering agent harness delivering **DSH Office v1.9.3's full non-UI hard-governance kernel** over PLE Serve Protocol v1 WebSocket RPC for Google's **Physical-Engineering's Last Exam (PLE)**.
 
+## Verified Dev-Set Results (`planto` v1.0.1)
+
+- **Full 29/29 Public Dev Set (`google-cloud/gemini-4-neon`, Native Vision)**: **`0.6558`** (`65.58%` mean, **`+9.00 pp`** over `v0.9.1`'s `0.5658`), **29/29 usable artifacts, 0 crashes, 0 zeroes, 0 timeouts, 0 provenance warnings**, with **4 perfect `1.000` scores** (`data-center-site-model`, `emergency-spillway-check`, `backfeed-energization-reply`, `solar-supplemental-review`) and **9 tasks `> 0.90`**.
+- **Discipline & Grader Breakdown (`v0.9.1 -> v1.0.1`)**:
+  - **Electrical (9)**: `0.5895 -> 0.7782` (`+18.86 pp`) · **Civil (9)**: `0.5699 -> 0.7096` (`+13.97 pp`) · **Mechanical (7)**: `0.6732 -> 0.6269` (`-4.63 pp`) · **Structural (4)**: `0.3153 -> 0.3102` (`-0.51 pp`)
+  - **`rubric` (14)**: `0.5897 -> 0.7572` (`+16.75 pp`) · **`checks-judge` (3)**: `0.5208 -> 0.6407` (`+11.99 pp`) · **`checks` (12)**: `0.5492 -> 0.5414` (`-0.79 pp`)
+- **Efficiency & Stage 2 Token-Cap Headroom**: Averages **`10.8M` input + `0.35M` output tokens/task** (`313.6M` in / `10.1M` out across 29 tasks — **`~9×` below the 100M per-task Stage 2 token cap**), **`74.0%`** KV-cache hit rate on Neon (**`87.8%`** on Carbon), and **`45.3 min/task`** average runtime (`12.6%` of the 6-hour limit).
+- **Cross-Model Generalizability (`google-cloud/gemini-4-carbon`, zero code changes)**: Evaluated on 5 stratified tasks spanning all 4 disciplines and 3 grader types (`5/5 status=ok`, `0` crashes, **`87.8%`** real KV-cache hit rate): `fire-test-validation-memo` `0.6635` (within `1.9%` of Neon), `lv-cable-sizing` `0.4609` (`95.5%` `G=1`, `100%` register), `frame-extension-method` `0.3867` (`100%` physics; prior `v0.9.1` Carbon `0.7812`), `wind-diaphragm-shear` `0.3254`, `data-center-site-model` `0.0000` (graceful partial recovery after upstream stalls; 4 non-stalled mean `0.4591`).
+
 ## Architecture (Mapped to $s = 0.4\,p + 0.6\,G\,O'$)
 
 1. **Zero-Token Routing, Complexity & Archetype Classifier (`src/dsh-governance.mjs`)**:
